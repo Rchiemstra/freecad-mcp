@@ -183,6 +183,7 @@ def test_listener_bind_failure_does_not_construct_transport_or_leave_capacity(
 def test_request_identity_callbacks_bracket_success_and_dispatch_failure() -> None:
     current = threading.local()
     events: list[tuple[str, object]] = []
+    cleared = threading.Semaphore(0)
 
     def capture(**identity: object) -> None:
         assert not hasattr(current, "identity")
@@ -193,6 +194,12 @@ def test_request_identity_callbacks_bracket_success_and_dispatch_failure() -> No
         assert hasattr(current, "identity")
         events.append(("clear", current.identity))
         del current.identity
+        cleared.release()
+
+    def wait_for_clear() -> None:
+        # The listener clears the identity after it has sent the response, so
+        # the next request could reach another worker before that.
+        assert cleared.acquire(timeout=10), "the request identity was not cleared"
 
     listener, loop = _running_listener(
         capture_request_identity=capture,
@@ -223,6 +230,7 @@ def test_request_identity_callbacks_bracket_success_and_dispatch_failure() -> No
         assert response is not None
         assert response["result"]["instance_id"] == "runtime-a"
         assert response["result"]["pid"] == 42
+        wait_for_clear()
 
         status, response = _post_json(
             listener,
@@ -233,6 +241,7 @@ def test_request_identity_callbacks_bracket_success_and_dispatch_failure() -> No
         assert response is not None
         assert response["error"] == {"code": -32603, "message": "Internal error"}
         assert "sensitive-dispatch-detail" not in json.dumps(response)
+        wait_for_clear()
 
         request = urllib.request.Request(
             f"http://127.0.0.1:{listener.server_address[1]}/jsonrpc",
@@ -243,6 +252,7 @@ def test_request_identity_callbacks_bracket_success_and_dispatch_failure() -> No
         with urllib.request.urlopen(request, timeout=2) as malformed_response:
             malformed = json.loads(malformed_response.read())
         assert malformed["error"] == {"code": -32700, "message": "Parse error"}
+        wait_for_clear()
     finally:
         listener.begin_shutdown()
         listener.shutdown()
