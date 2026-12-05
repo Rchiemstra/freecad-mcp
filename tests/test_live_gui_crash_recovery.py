@@ -10,13 +10,25 @@ import pytest
 pytest_plugins = ["pytester"]
 pytestmark = pytest.mark.unit
 
+# These stand-ins deliberately crash. Do not let an external Linux core
+# collector delay their exit status; production FreeCAD processes are unchanged.
+_NO_CORE_CHILD = """
+import sys
+if sys.platform == "linux":
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    zero = ctypes.c_ulong(0)
+    if libc.prctl(4, zero, zero, zero, zero) != 0:  # PR_SET_DUMPABLE
+        raise OSError(ctypes.get_errno(), "could not disable dummy process core dumps")
+"""
+
 
 @pytest.fixture
 def process_factory():
     processes = []
 
     def start(code):
-        process = subprocess.Popen([sys.executable, "-c", code])
+        process = subprocess.Popen([sys.executable, "-c", _NO_CORE_CHILD + code])
         processes.append(process)
         return process
 
@@ -25,6 +37,22 @@ def process_factory():
         if process.poll() is None:
             process.kill()
         process.wait(timeout=5)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux dumpability control")
+def test_dummy_dumpability_does_not_change_parent(process_factory, capfd):
+    import ctypes
+
+    libc = ctypes.CDLL(None)
+    zero = ctypes.c_ulong(0)
+    before = libc.prctl(3, zero, zero, zero, zero)  # PR_GET_DUMPABLE
+    process = process_factory(
+        "import ctypes; libc = ctypes.CDLL(None); zero = ctypes.c_ulong(0); "
+        "print(libc.prctl(3, zero, zero, zero, zero), flush=True)"
+    )
+    assert process.wait(timeout=5) == 0
+    assert capfd.readouterr().out.strip() == "0"
+    assert libc.prctl(3, zero, zero, zero, zero) == before
 
 
 @pytest.mark.parametrize("code, expected, name", [
@@ -152,6 +180,12 @@ def test_pytest_reports_and_recovers(pytester, monkeypatch, phase, restart_fails
     root = Path(__file__).resolve().parents[1]
     monkeypatch.setenv("PYTHONPATH", os.pathsep.join((str(root), str(root / "src"))))
     events = pytester.path / "events"
+    # The pipe trigger cannot be consumed until dump suppression has run.
+    fake_gui_code = _NO_CORE_CHILD + (
+        "import os, signal, sys\n"
+        "sys.stdin.buffer.read(1)\n"
+        "os.kill(os.getpid(), signal.SIGSEGV)\n"
+    )
     pytester.makeconftest(f'''
 import signal
 import subprocess
@@ -179,16 +213,20 @@ def launch(factory):
         pytest.fail('fake restart rejected')
     workdir = factory.mktemp('fake_gui')
     (workdir / 'freecad_output.log').write_text('crash output\\n')
-    process = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
+    process = subprocess.Popen([sys.executable, '-c', {fake_gui_code!r}],
+                               stdin=subprocess.PIPE)
     gui = live.LiveGui(process.pid, workdir / 'manifest', workdir,
                        [workdir / 'freecad_output.log', workdir / 'freecad.log'])
     gui.process = process
     try:
         yield gui
     finally:
-        if process.poll() is None:
-            process.kill()
-        process.wait(timeout=5)
+        try:
+            if process.poll() is None:
+                process.kill()
+            process.wait(timeout=5)
+        finally:
+            process.stdin.close()
         record('stop ' + str(starts))
 live._launch_live_gui = launch
 
@@ -199,9 +237,10 @@ class Client:
 live.McpClient = Client
 
 def die(session):
-    import os
-    os.kill(session.gui.pid, signal.SIGSEGV)
-    session.gui.process.wait(timeout=5)
+    process = session.gui.process
+    process.stdin.write(b'x')
+    process.stdin.flush()
+    assert process.wait(timeout=5) == -signal.SIGSEGV
 
 @pytest.fixture
 def scenario(mcp, _live_gui_session):
