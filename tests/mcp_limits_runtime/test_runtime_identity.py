@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -205,12 +207,21 @@ def test_find_git_root_walks_up_from_nested_package(tmp_path: Path) -> None:
     assert runtime_identity._find_git_root(module) != repo / "src"
 
 
-def test_find_git_root_returns_none_without_git_metadata(tmp_path: Path) -> None:
+def test_find_git_root_returns_none_without_git_metadata(
+    tmp_path: Path, monkeypatch
+) -> None:
     module = tmp_path / "src" / "pkg" / "mod.py"
     module.parent.mkdir(parents=True)
     module.write_text("# stub\n", encoding="utf-8")
+    ancestor_git_paths = {parent / ".git" for parent in tmp_path.resolve().parents}
+    real_exists = Path.exists
 
-    assert runtime_identity._find_git_root(module) is None
+    def exists(path: Path) -> bool:
+        return path not in ancestor_git_paths and real_exists(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "exists", exists)
+        assert runtime_identity._find_git_root(module) is None
 
 
 def test_find_git_root_accepts_git_file_worktree(tmp_path: Path) -> None:
@@ -223,22 +234,88 @@ def test_find_git_root_accepts_git_file_worktree(tmp_path: Path) -> None:
     assert runtime_identity._find_git_root(module) == repo
 
 
-def test_read_checkout_git_honest_without_git_metadata() -> None:
-    git_root = runtime_identity._git_root()
-    checkout = runtime_identity.read_checkout_git()
+@pytest.fixture
+def git_repo(tmp_path: Path, monkeypatch) -> Path:
+    # Keep Git's repository, config, and commit identity local to this test.
+    for name in tuple(os.environ):
+        if name.startswith("GIT_"):
+            monkeypatch.delenv(name)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    for role in ("AUTHOR", "COMMITTER"):
+        monkeypatch.setenv(f"GIT_{role}_NAME", "Runtime Identity Test")
+        monkeypatch.setenv(f"GIT_{role}_EMAIL", "runtime-test@example.invalid")
+        monkeypatch.setenv(f"GIT_{role}_DATE", "2026-01-01T00:00:00Z")
 
-    if git_root is None:
-        assert checkout == {
-            "git_commit": "unknown",
-            "git_dirty": None,
-            "available": False,
-        }
-        return
+    git = ["git", "-C", str(tmp_path)]
+    subprocess.run([*git, "init", "--template="], check=True, capture_output=True)
+    (tmp_path / "tracked.txt").write_text("clean\n", encoding="utf-8")
+    subprocess.run([*git, "add", "tracked.txt"], check=True, capture_output=True)
+    subprocess.run(
+        [*git, "commit", "-m", "Initial commit"], check=True, capture_output=True
+    )
+    return tmp_path
 
-    src_root = Path(runtime_identity.__file__).resolve().parents[2]
-    assert git_root != src_root or not (src_root / ".git").exists()
-    assert checkout["available"] is True
-    assert checkout["git_commit"] != "unknown"
+
+def test_read_checkout_git_reports_clean_and_dirty_tree(
+    git_repo: Path, monkeypatch
+) -> None:
+    monkeypatch.setattr(runtime_identity, "_git_root", lambda: git_repo)
+    head = subprocess.check_output(
+        ["git", "-C", str(git_repo), "rev-parse", "HEAD"], text=True
+    ).strip()
+
+    assert runtime_identity.read_checkout_git() == {
+        "git_commit": head,
+        "git_dirty": False,
+        "available": True,
+    }
+
+    (git_repo / "tracked.txt").write_text("modified\n", encoding="utf-8")
+
+    assert runtime_identity.read_checkout_git() == {
+        "git_commit": head,
+        "git_dirty": True,
+        "available": True,
+    }
+
+
+def test_read_checkout_git_unavailable_without_root(monkeypatch) -> None:
+    monkeypatch.setattr(runtime_identity, "_git_root", lambda: None)
+    run = MagicMock()
+    monkeypatch.setattr(runtime_identity.subprocess, "run", run)
+
+    assert runtime_identity.read_checkout_git() == {
+        "git_commit": "unknown",
+        "git_dirty": None,
+        "available": False,
+    }
+    run.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        subprocess.TimeoutExpired("git", 10),
+        subprocess.CalledProcessError(128, "git"),
+        OSError("Git could not be started"),
+    ],
+    ids=["timeout", "nonzero-exit", "os-error"],
+)
+def test_read_checkout_git_unavailable_on_git_failure(
+    git_repo: Path, monkeypatch, error: Exception
+) -> None:
+    monkeypatch.setattr(runtime_identity, "_git_root", lambda: git_repo)
+    run = MagicMock(side_effect=error)
+    monkeypatch.setattr(runtime_identity.subprocess, "run", run)
+
+    assert runtime_identity.read_checkout_git() == {
+        "git_commit": "unknown",
+        "git_dirty": None,
+        "available": False,
+    }
+    run.assert_called_once()
+    assert run.call_args.args[0] == ["git", "-C", str(git_repo), "rev-parse", "HEAD"]
 
 
 def test_stale_mcp_vs_addon_commits_warn_with_unknown_build_ids() -> None:
