@@ -637,6 +637,7 @@ def test_active_cancellation_kills_descendant_and_next_job_succeeds(tmp_path):
     doc = _document("WorkerActiveCancellation")
     manager = WorkerManager(_runtime(), str(MODULE_DIR))
     pidfile = tmp_path / "descendant.pid"
+    pending_pidfile = pidfile.with_suffix(".tmp")
     result = []
     try:
         workspace = manager.create_workspace()
@@ -647,7 +648,9 @@ def test_active_cancellation_kills_descendant_and_next_job_succeeds(tmp_path):
             "'ping','-n','60','127.0.0.1'] if os.name=='nt' else ['sleep','60'])\n"
             "child=subprocess.Popen(command,stdout=subprocess.DEVNULL,"
             "stderr=subprocess.DEVNULL)\n"
-            f"open({str(pidfile)!r},'w').write(str(child.pid))\n"
+            # Publish the ready marker only after the parent can read the complete value.
+            f"with open({str(pending_pidfile)!r},'w') as stream: stream.write(str(child.pid))\n"
+            f"os.replace({str(pending_pidfile)!r}, {str(pidfile)!r})\n"
             "time.sleep(60)"
         )
         thread = threading.Thread(
