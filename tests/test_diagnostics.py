@@ -727,6 +727,20 @@ class TestP10GetViewFallback:
         assert "Pad" in text
         conn.capture_state.assert_called_once()
 
+    def test_fallback_uses_requested_document_when_gui_state_is_unavailable(self):
+        conn = _ok_conn()
+        conn.get_active_screenshot.return_value = None
+        conn.get_gui_state.return_value = {"ok": False}
+        conn.capture_state.return_value = make_capture_state_success(
+            "Named", {"Pad": {"name": "Pad", "face_count": 6}}
+        )
+
+        response = get_view_operation(conn, "Isometric", document="Named")
+
+        assert not response.isError
+        assert "Pad" in _text(response)
+        conn.capture_state.assert_called_once_with("Named", None)
+
     def test_falls_back_to_message_when_capture_fails(self):
         conn = MagicMock()
         conn.get_active_screenshot.return_value = None

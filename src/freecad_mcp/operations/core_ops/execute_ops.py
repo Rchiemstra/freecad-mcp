@@ -123,14 +123,16 @@ def _get_view_geometry_fallback(
     freecad: FreeCADConnection,
     focus_object: str | None,
     focus_objects: list[str] | None,
+    document: str | None = None,
 ) -> ToolResponse:
-    doc = None
-    try:
-        gui = freecad.get_gui_state()
-        if isinstance(gui, dict):
-            doc = gui.get("active_document") or gui.get("activeDocument")
-    except Exception:
-        doc = None
+    doc = document
+    if not doc:
+        try:
+            gui = freecad.get_gui_state()
+            if isinstance(gui, dict):
+                doc = gui.get("active_document") or gui.get("activeDocument")
+        except Exception:
+            doc = None
     if not doc:
         raise RuntimeError("active_state fallback requires an active document")
     names = None
@@ -194,7 +196,7 @@ def get_view_operation(
     # Return a compact geometric state of the focus object (or all objects) as a
     # text-only stand-in so the agent still gets something to reason about.
     try:
-        return _get_view_geometry_fallback(freecad, focus_object, focus_objects)
+        return _get_view_geometry_fallback(freecad, focus_object, focus_objects, document)
     except Exception as e:
         logger.error(f"get_view fallback failed: {e}")
     return tool_fail(

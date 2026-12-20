@@ -10,6 +10,7 @@ from typing import Any
 
 import FreeCADGui
 
+from ..gui_context_snapshot import find_3d_view
 from ..gui_dispatch import _flush_gui_events
 from .focus_helpers import (
     apply_yaw,
@@ -57,7 +58,9 @@ def save_active_screenshot(
     legacy GUI-handler return contract).
     """
     try:
-        view = FreeCADGui.ActiveDocument.ActiveView
+        gui_document = FreeCADGui.ActiveDocument
+        active_view = gui_document.ActiveView
+        view = find_3d_view(gui_document, active_view)
         if not hasattr(view, "saveImage"):
             return "Current view does not support screenshots"
 
@@ -65,7 +68,8 @@ def save_active_screenshot(
 
         focus_names = normalize_focus_names(focus_object, focus_objects)
         targets = resolve_focus_targets(focus_names)
-        focused_selection = frame_on_targets(view, targets)
+        # The selection framing message operates on the active tab only.
+        focused_selection = view is active_view and frame_on_targets(view, targets)
         _flush_gui_events()
         if focused_selection:
             FreeCADGui.Selection.clearSelection()

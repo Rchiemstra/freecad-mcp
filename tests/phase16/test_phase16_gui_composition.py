@@ -196,6 +196,28 @@ def test_view_snapshot_resolves_only_the_named_document(monkeypatch) -> None:
     assert requested == ["Named"]
 
 
+def test_view_snapshot_uses_existing_3d_view_while_sheet_is_active() -> None:
+    from addon.FreeCADMCP.rpc_server.gui_context_snapshot import capture_baseline
+
+    sheet = SimpleNamespace(objectName=lambda: "Sheet")
+    model = SimpleNamespace(
+        getCamera=lambda: "OrthographicCamera { }",
+        getSize=lambda: (640, 480),
+        objectName=lambda: "ModelView",
+    )
+    gui_document = SimpleNamespace(
+        activeView=lambda: sheet,
+        mdiViewsOfType=lambda name: [model] if name == "Gui::View3DInventor" else [],
+    )
+    gui_module = SimpleNamespace(getDocument=lambda name: gui_document)
+
+    baseline = capture_baseline(gui_module, "Model")
+
+    assert baseline["active_view"] == "ModelView"
+    assert baseline["camera"] == "OrthographicCamera { }"
+    assert (baseline["viewport_width"], baseline["viewport_height"]) == (640, 480)
+    assert gui_document.activeView() is sheet
+
 def test_live_start_composes_gui_collaborators_before_bridge_publication() -> None:
     source = inspect.getsource(
         __import__(
