@@ -16,6 +16,9 @@ from addon.FreeCADMCP.rpc_server.methods.gui_methods_ops import document_ops
 from addon.FreeCADMCP.rpc_server.methods.gui_methods_ops.collaboration_context_core import (
     request_actor,
 )
+from freecad_mcp._shared.protocol.open_document_contract import (
+    parse_open_document_response,
+)
 from freecad_mcp.freecad_client import FreeCADConnection
 from freecad_mcp.freecad_client_ops.connection_methods.connection_headers_ops import (
     configure_rpc_session,
@@ -227,3 +230,29 @@ def test_open_document_without_session_does_not_call_plain_rpc(monkeypatch) -> N
 
     assert result.get("success") is False
     assert result["error_code"] == "LEASE_PROTOCOL_REQUIRED"
+    parsed = parse_open_document_response(result)
+    assert parsed["error_code"] == "LEASE_PROTOCOL_REQUIRED"
+    assert parsed["outcome"] == "rejected"
+    assert parsed["committed"] is False
+    assert parsed["retry_safe"] is True
+
+
+def test_live_dispatch_requires_session_before_invoking_handler(monkeypatch) -> None:
+    # Exercise the authorization decision with an inert stub; no code or transport is used.
+    import importlib
+
+    module = importlib.import_module(
+        "addon.FreeCADMCP.rpc_server.methods.dispatch_helpers_ops.dispatch_core"
+    )
+    monkeypatch.setattr(module, "_remote_write_method", lambda *_: False)
+    collaborators, _provider = _execution_collaborators(
+        identity={"instance_id": "runtime-1", "request_id": "request-1"}
+    )
+    handler = MagicMock(return_value={"success": True})
+    facade = SimpleNamespace(_execution_collaborators=collaborators, execute_code=handler)
+
+    result = dispatch_core(facade, "execute_code", ())
+
+    assert result["success"] is False
+    assert result["error_code"] == "LEASE_PROTOCOL_REQUIRED"
+    handler.assert_not_called()
