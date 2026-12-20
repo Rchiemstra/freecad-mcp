@@ -280,14 +280,15 @@ def open_document(conn, path: str, module: str | None = None) -> dict[str, Any]:
     )
     if routed is not None:
         return routed
-    return {
-        "success": False,
-        "error_code": "LEASE_PROTOCOL_REQUIRED",
-        "error": (
-            "This operation requires a handshake_v2 session and an "
-            "immutable authenticated request envelope"
-        ),
-    }
+    from freecad_mcp._shared.protocol.open_document_contract import (
+        make_open_document_failure,
+    )
+
+    return make_open_document_failure(
+        "LEASE_PROTOCOL_REQUIRED",
+        "This operation requires a handshake_v2 session and an "
+        "immutable authenticated request envelope. No document was opened.",
+    )
 
 
 def activate_document(conn, doc_name: str) -> dict[str, Any]:

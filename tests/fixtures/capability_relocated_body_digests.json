@@ -21,7 +21,7 @@
     "connection_stale_ops": "2acaca31435271e4bebf58ed376e14b8186d52c802c7a54b282e01340dae4bfe",
     "connection_v2_context_helpers": "c5c292607982c0de4b361be08eee86196d0ac86abe5834bb9f4cd3e718fcf784",
     "connection_v2_ops": "82fa1fd40aa29cc67f4ec0701e2815fef50d43918dc2145acba134b221843fbf",
-    "connection_view_ops": "5ab9d1888a9d96bf0978f022ce48c995f05020f71139cde006cf199796070421"
+    "connection_view_ops": "9d257fad28140d25397882893a139e3d7baaf17f91f7f84c6dfdac2895b8797d"
   },
   "register_modules": {
     "tools_advanced_a": "fe5bf57c35d641049bdd2d4e1c0d1cdae30d4e397ef369db438f3d6d400376dc",

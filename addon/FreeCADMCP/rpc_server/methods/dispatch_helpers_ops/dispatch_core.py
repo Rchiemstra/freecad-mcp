@@ -7,6 +7,7 @@ from .dispatch_core_enforcement_auth import (
     auth_refusal_lane,
     elevate_rpc_session_identity_or_error,
     emit_auth_gate_refusal,
+    is_read_only_execute,
 )
 
 try:
@@ -230,7 +231,10 @@ def dispatch(self, method, params):
 
     try:
         degraded_save = None
-        if method in AUTHENTICATED_METHODS and method not in _LEGACY_LEASE_STUB_METHODS:
+        requires_auth = method in AUTHENTICATED_METHODS or (
+            method == "execute_code" and not is_read_only_execute(method, params)
+        )
+        if requires_auth and method not in _LEGACY_LEASE_STUB_METHODS:
             collaborators = self._execution_collaborators
             degraded_save = _legacy_save_copy_invocation(method, params, collaborators)
             if degraded_save is None:
