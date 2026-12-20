@@ -221,13 +221,24 @@ def test_production_dispatch_refuses_live_fixture_mutations_while_paused():
         getattr(leaves, name).assert_not_called()
 
 
-def test_execute_dispatch_reports_document_in_current_operation():
+def test_execute_dispatch_reports_document_in_current_operation(monkeypatch):
     from addon.FreeCADMCP.rpc_server.methods.dispatch_helpers_ops.dispatch_core import (
         dispatch,
     )
 
+    import importlib
+
+    module = importlib.import_module(
+        "addon.FreeCADMCP.rpc_server.methods.dispatch_helpers_ops.dispatch_core"
+    )
+    monkeypatch.setattr(module, "elevate_rpc_session_identity_or_error", lambda *_: None)
     observed = {}
-    leaves = SimpleNamespace()
+    leaves = SimpleNamespace(
+        _execution_collaborators=SimpleNamespace(
+            request_identity_provider=lambda: SimpleNamespace(get_request_identity=dict),
+            session_manager=MagicMock(),
+        )
+    )
 
     def execute_code(_code, _options):
         observed.update(automation_pause.status())

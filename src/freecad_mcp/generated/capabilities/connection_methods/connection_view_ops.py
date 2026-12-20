@@ -286,7 +286,8 @@ def open_document(conn, path: str, module: str | None = None) -> dict[str, Any]:
 
     return make_open_document_failure(
         "LEASE_PROTOCOL_REQUIRED",
-        "This operation requires authenticated RPC v2. No document was opened.",
+        "This operation requires a handshake_v2 session and an "
+        "immutable authenticated request envelope. No document was opened.",
     )
 
 
