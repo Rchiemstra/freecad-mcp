@@ -201,6 +201,24 @@ def test_screenshot_uses_document_names_complete_schema_and_png_base64():
     assert saved[("Model", "actor-a")] == _baseline("Model")
 
 
+def test_screenshot_uses_native_3d_view_selection_with_stale_sheet_context():
+    model, other = _Document("Model"), _Document("Other")
+    prior = {**_baseline("Other"), "active_view": "Sheet"}
+    saved = {("Other", "actor-a"): prior}
+
+    def render(name, actor):
+        assert name == "Other"
+        assert saved[(name, actor)]["active_view"] == ""
+        return PNG
+
+    facade, _, _ = _facade(
+        documents=[model, other], saved=saved, render=render, active_document=model
+    )
+
+    assert base64.b64decode(get_active_screenshot(facade, document="Other")) == PNG
+    assert saved[("Other", "actor-a")] == prior
+    assert facade._gui_collaborators.freecad.ActiveDocument is model
+
 def test_temporary_context_restores_exact_snapshot_after_success_and_render_error():
     previous = _baseline("Model")
     facade, _, calls = _facade(saved={("Model", "actor-a"): previous})

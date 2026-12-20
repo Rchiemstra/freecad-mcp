@@ -54,6 +54,14 @@ def _viewport_size(viewport):
     return 1, 1
 
 
+def find_3d_view(gui_document, active_view):
+    """Use an existing 3D view without changing the active GUI tab."""
+    if callable(getattr(active_view, "getCamera", None)):
+        return active_view
+    views = gui_document.mdiViewsOfType("Gui::View3DInventor")
+    return views[0] if views else None
+
+
 def capture_baseline(gui_module, document_name):
     try:
         gui_document = gui_module.getDocument(document_name)
@@ -61,7 +69,8 @@ def capture_baseline(gui_module, document_name):
         gui_document = None
     if gui_document is None:
         raise RuntimeError(f"GUI document not found: {document_name}")
-    viewport = gui_document.activeView()
+    active_view = gui_document.activeView()
+    viewport = find_3d_view(gui_document, active_view) or active_view
     if viewport is None:
         raise RuntimeError(f"No 3D view for document: {document_name}")
     camera = str(viewport.getCamera()) if hasattr(viewport, "getCamera") else ""
@@ -82,4 +91,4 @@ def capture_baseline(gui_module, document_name):
     }
 
 
-__all__ = ["capture_baseline"]
+__all__ = ["capture_baseline", "find_3d_view"]

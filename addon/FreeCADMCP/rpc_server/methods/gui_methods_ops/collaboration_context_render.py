@@ -141,6 +141,9 @@ def render_personal_context_gui(
         width=width,
         height=height,
     )
+    # An empty view name lets the native renderer choose an existing 3D view
+    # of this document, even when the actor context names a different tab.
+    context["active_view"] = ""
     image = render_temporary_context_gui(
         facade,
         _document_name(document),

@@ -278,3 +278,30 @@ def test_capture_active_view_png_bytes_reads_saved_file(monkeypatch):
 
     assert error is None
     assert data == expected
+
+
+def test_save_screenshot_uses_3d_view_without_switching_active_sheet(monkeypatch, tmp_path):
+    from unittest.mock import MagicMock
+
+    from addon.FreeCADMCP.rpc_server.view_manager_ops import screenshot
+
+    sheet = SimpleNamespace()
+    model = MagicMock()
+    model.getSize.return_value = (640, 480)
+    gui_document = SimpleNamespace(
+        ActiveView=sheet,
+        mdiViewsOfType=lambda name: [model] if name == "Gui::View3DInventor" else [],
+    )
+    gui = SimpleNamespace(ActiveDocument=gui_document, SendMsgToActiveView=MagicMock())
+    monkeypatch.setattr(screenshot, "FreeCADGui", gui)
+    monkeypatch.setattr(screenshot, "_flush_gui_events", lambda **kwargs: None)
+    path = str(tmp_path / "model.png")
+
+    assert screenshot.save_active_screenshot(path) is True
+    model.saveImage.assert_called_once_with(path, 640, 480, "Current")
+    gui.SendMsgToActiveView.assert_not_called()
+    assert gui_document.ActiveView is sheet
+
+    gui_document.mdiViewsOfType = lambda _name: []
+    assert screenshot.save_active_screenshot(path) == "Current view does not support screenshots"
+    model.saveImage.assert_called_once()
