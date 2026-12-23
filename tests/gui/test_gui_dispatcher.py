@@ -354,63 +354,76 @@ def test_timeout_after_start_keeps_late_result_on_original_request(monkeypatch):
     assert second == ["second"]
 
 
-def test_running_timeout_rejects_new_work_until_original_request_finishes():
+def test_running_timeout_rejects_new_work_until_original_request_finishes(monkeypatch):
     _app()
     dispatcher = GuiDispatcher()
+    queued = threading.Event()
     started = threading.Event()
     release = threading.Event()
+    first_finished = threading.Event()
     first_errors = []
+    second_errors = []
+    second_executed = []
+
+    original_enqueue = dispatcher._core._enqueue
+
+    def enqueue_before_timeout_wait(request):
+        if request.request_id != "original":
+            return original_enqueue(request)
+        # Test an execution timeout, independently of queue scheduling or
+        # the time it takes the worker to start. Keep the actual timeout.
+        request.deadline_at = None
+        should_wake = original_enqueue(request)
+        queued.set()
+        assert started.wait(30.0)
+        return should_wake
+
+    monkeypatch.setattr(dispatcher._core, "_enqueue", enqueue_before_timeout_wait)
 
     def slow_task():
         started.set()
-        release.wait(1.0)
+        assert release.wait(30.0)
         return "late"
 
     def submit_first():
         try:
-            dispatcher.submit(slow_task, 0.02)
+            dispatcher.submit(slow_task, 0.02, request_id="original")
         except Exception as exc:
             first_errors.append(exc)
-
-    first = threading.Thread(target=submit_first)
-    first.start()
-    deadline = time.monotonic() + 1.0
-    while dispatcher.pending_count != 1 and time.monotonic() < deadline:
-        time.sleep(0.001)
-
-    original_is_gui_thread = dispatcher._core._is_gui_thread
-
-    def drain_on_declared_owner():
-        owner = threading.get_ident()
-        dispatcher._core._is_gui_thread = lambda: threading.get_ident() == owner
-        dispatcher._drain_one()
-
-    drain = threading.Thread(target=drain_on_declared_owner)
-    drain.start()
-    assert started.wait(0.2)
-    first.join(timeout=0.2)
-
-    assert len(first_errors) == 1
-    assert "execution continues in FreeCAD" in str(first_errors[0])
-
-    second_errors = []
+        finally:
+            first_finished.set()
 
     def submit_second():
         try:
-            dispatcher.submit(lambda: "must not run", 1.0)
+            assert first_finished.wait(30.0)
+            dispatcher.submit(lambda: second_executed.append(True), 1.0)
         except Exception as exc:
             second_errors.append(exc)
+        finally:
+            release.set()
 
+    first = threading.Thread(target=submit_first)
     second = threading.Thread(target=submit_second)
+    first.start()
     second.start()
-    second.join(timeout=0.2)
+    try:
+        assert queued.wait(30.0)
+        dispatcher._drain_one()
+    finally:
+        release.set()
+        first.join(timeout=30.0)
+        second.join(timeout=30.0)
+
+    assert not first.is_alive()
+    assert not second.is_alive()
+    assert len(first_errors) == 1
+    assert isinstance(first_errors[0], GuiDispatchTimeout)
+    assert first_errors[0].timeout_stage == "during_execution"
+    assert "execution continues in FreeCAD" in str(first_errors[0])
     assert len(second_errors) == 1
     assert isinstance(second_errors[0], GuiBusyAfterTimeout)
     assert "new GUI work is rejected" in str(second_errors[0])
-
-    release.set()
-    drain.join(timeout=0.2)
-    dispatcher._core._is_gui_thread = original_is_gui_thread
+    assert second_executed == []
     assert dispatcher.submit(lambda: "recovered", 0.01) == "recovered"
 
 
