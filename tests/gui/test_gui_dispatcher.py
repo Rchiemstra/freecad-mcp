@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import threading
-import time
 from unittest.mock import MagicMock
 
 import FreeCADGui
@@ -37,13 +36,21 @@ def _flush_posted_dispatch_wakes(monkeypatch):
         dispatchers.append(self)
 
     monkeypatch.setattr(GuiDispatcher, "__init__", tracked_init)
-    yield
-    app = QtCore.QCoreApplication.instance()
-    if app is not None:
-        app.processEvents()
+    try:
+        yield
+    finally:
         for dispatcher in dispatchers:
-            dispatcher.deleteLater()
-        app.processEvents()
+            threads = getattr(dispatcher, "_test_threads", ())
+            if any(thread.is_alive() for thread in threads):
+                dispatcher.stop_accepting()
+            for thread in threads:
+                _join(thread)
+        app = QtCore.QCoreApplication.instance()
+        if app is not None:
+            app.processEvents()
+            for dispatcher in dispatchers:
+                dispatcher.deleteLater()
+            app.processEvents()
 
 
 class _FakeQApp:
@@ -81,16 +88,39 @@ class _FakeOverlay:
         return self._visible
 
 
+def _track_queue(dispatcher):
+    queued = threading.Event()
+    original = dispatcher._core._enqueue
+
+    def enqueue(request):
+        wake = original(request)
+        queued.set()
+        return wake
+
+    dispatcher._core._enqueue = enqueue
+    return queued
+
+
+def _join(thread):
+    thread.join(timeout=30.0)
+    assert not thread.is_alive()
+
+
 def _queue_one(dispatcher, value="task"):
     """Submit one request from a worker thread and wait until it is queued."""
     result = []
+    queued = _track_queue(dispatcher)
     thread = threading.Thread(
-        target=lambda: result.append(dispatcher.submit(lambda: value, 2.0))
+        target=lambda: result.append(dispatcher.submit(lambda: value, None))
     )
+    dispatcher._test_threads = [thread]
     thread.start()
-    deadline = time.monotonic() + 1.0
-    while dispatcher.pending_count < 1 and time.monotonic() < deadline:
-        time.sleep(0.001)
+    try:
+        assert queued.wait(30.0)
+    except BaseException:
+        dispatcher.stop_accepting()
+        _join(thread)
+        raise
     return thread, result
 
 
@@ -101,7 +131,7 @@ def test_gui_thread_self_dispatch_executes_directly_without_deadlock():
 
 
 def test_self_dispatch_and_queued_dispatch_share_exception_semantics():
-    app = _app()
+    _app()
     dispatcher = GuiDispatcher()
 
     def fail():
@@ -122,53 +152,91 @@ def test_self_dispatch_and_queued_dispatch_share_exception_semantics():
         except GuiTaskError as exc:
             queued_error.append(str(exc))
 
-    thread = threading.Thread(target=worker)
+    thread, completion = _completion_thread(worker)
     thread.start()
     try:
-        _process_until(app, lambda: not thread.is_alive(), timeout=30.0)
+        completion.wait()
     finally:
         dispatcher.stop_accepting()
-        thread.join(timeout=30.0)
+        _join(thread)
 
     assert queued_error == [direct_error]
 
 
 def test_timed_out_request_cannot_contaminate_the_next_request():
-    app = _app()
+    _app()
     dispatcher = GuiDispatcher()
     outcomes = []
+    finished = threading.Event()
 
     def first():
         try:
             dispatcher.submit(lambda: "late", timeout=0.01)
         except Exception as exc:
             outcomes.append(type(exc).__name__)
+        finally:
+            finished.set()
 
     first_thread = threading.Thread(target=first)
     first_thread.start()
-    first_thread.join(timeout=0.2)
+    try:
+        assert finished.wait(30.0)
+    finally:
+        if not finished.is_set():
+            dispatcher.stop_accepting()
+        _join(first_thread)
     assert outcomes == ["GuiDispatchTimeout"]
 
+    queued = _track_queue(dispatcher)
     second_result = []
-    second_thread = threading.Thread(
-        target=lambda: second_result.append(dispatcher.submit(lambda: "second", 1.0))
+    second_thread, completion = _completion_thread(
+        lambda: second_result.append(dispatcher.submit(lambda: "second", None))
     )
     second_thread.start()
-    deadline = time.monotonic() + 1.0
-    while second_thread.is_alive() and time.monotonic() < deadline:
-        app.processEvents()
-    second_thread.join(timeout=0.2)
-
+    try:
+        assert queued.wait(30.0)
+        completion.wait()
+    finally:
+        dispatcher.stop_accepting()
+        _join(second_thread)
     assert second_result == ["second"]
     assert dispatcher.pending_count == 0
 
 
-def _process_until(app, predicate, timeout=1.0):
-    deadline = time.monotonic() + timeout
-    while not predicate() and time.monotonic() < deadline:
-        app.processEvents()
-        time.sleep(0.001)
-    assert predicate()
+class _Completion(QtCore.QObject):
+    done = QtCore.Signal()
+
+    def __init__(self):
+        super().__init__()
+        self.finished = threading.Event()
+        self.loop = QtCore.QEventLoop()
+        self.done.connect(self.loop.quit, QtCore.Qt.QueuedConnection)
+
+    def signal(self):
+        self.finished.set()
+        self.done.emit()
+
+    def wait(self):
+        if not self.finished.is_set():
+            timer = QtCore.QTimer()
+            timer.setSingleShot(True)
+            timer.timeout.connect(self.loop.quit)
+            timer.start(30000)
+            self.loop.exec()
+            timer.stop()
+        assert self.finished.is_set(), "worker did not finish in time"
+
+
+def _completion_thread(target):
+    completion = _Completion()
+
+    def run():
+        try:
+            target()
+        finally:
+            completion.signal()
+
+    return threading.Thread(target=run), completion
 
 
 def test_burst_is_fifo_has_no_duplicate_execution_and_one_unit_per_callback():
@@ -177,84 +245,103 @@ def test_burst_is_fifo_has_no_duplicate_execution_and_one_unit_per_callback():
     executed = []
     results = []
     threads = []
-    for value in range(3):
-        thread = threading.Thread(
-            target=lambda item=value: results.append(
-                dispatcher.submit(lambda: executed.append(item) or item, 1.0)
+    queued = _track_queue(dispatcher)
+    try:
+        for value in range(3):
+            queued.clear()
+            thread = threading.Thread(
+                target=lambda item=value: results.append(
+                    dispatcher.submit(lambda: executed.append(item) or item, None)
+                )
             )
-        )
-        thread.start()
-        threads.append(thread)
-        deadline = time.monotonic() + 1.0
-        while dispatcher.pending_count < value + 1 and time.monotonic() < deadline:
-            time.sleep(0.001)
-
-    dispatcher._drain_one()
-    assert executed == [0]
-    assert dispatcher.pending_count == 2
-    dispatcher._drain_one()
-    assert executed == [0, 1]
-    assert dispatcher.pending_count == 1
-    dispatcher._drain_one()
-    for thread in threads:
-        thread.join(timeout=0.2)
+            thread.start()
+            threads.append(thread)
+            assert queued.wait(30.0)
+        dispatcher._drain_one()
+        assert executed == [0]
+        assert dispatcher.pending_count == 2
+        dispatcher._drain_one()
+        assert executed == [0, 1]
+        assert dispatcher.pending_count == 1
+        dispatcher._drain_one()
+    finally:
+        dispatcher.stop_accepting()
+        for thread in threads:
+            _join(thread)
     assert executed == [0, 1, 2]
     assert sorted(results) == [0, 1, 2]
 
 
 def test_submission_during_callback_cannot_lose_wakeup():
-    app = _app()
+    _app()
     dispatcher = GuiDispatcher()
     first_started = threading.Event()
     release_first = threading.Event()
-    # Each thread records its own result: the two submitting threads may
-    # return in either order, only a lost wakeup must fail the test.
+    queued = threading.Event()
+    second_queued = threading.Event()
+    original_enqueue = dispatcher._core._enqueue
+    count = 0
+
+    def enqueue(request):
+        nonlocal count
+        wake = original_enqueue(request)
+        count += 1
+        if count == 1:
+            queued.set()
+        else:
+            second_queued.set()
+            release_first.set()
+        return wake
+
+    dispatcher._core._enqueue = enqueue
     results = {}
 
     def first_task():
         first_started.set()
-        release_first.wait(1.0)
+        assert release_first.wait(30.0)
         return "first"
 
-    first = threading.Thread(
-        target=lambda: results.__setitem__(
-            "first", dispatcher.submit(first_task, 2.0)
-        )
-    )
-    first.start()
-    deadline = time.monotonic() + 1.0
-    while dispatcher.pending_count != 1 and time.monotonic() < deadline:
-        time.sleep(0.001)
+    def submit_second():
+        assert first_started.wait(30.0)
+        results["second"] = dispatcher.submit(lambda: "second", None)
 
-    submit_second = threading.Thread(
-        target=lambda: (
-            first_started.wait(1.0),
-            results.__setitem__("second", dispatcher.submit(lambda: "second", 2.0)),
-        )
+    first = threading.Thread(
+        target=lambda: results.__setitem__("first", dispatcher.submit(first_task, None))
     )
-    submit_second.start()
-    threading.Timer(0.05, release_first.set).start()
-    _process_until(app, lambda: not first.is_alive() and not submit_second.is_alive())
-    first.join(timeout=0.2)
-    submit_second.join(timeout=0.2)
+    second, completion = _completion_thread(submit_second)
+    first.start()
+    second.start()
+    try:
+        assert queued.wait(30.0)
+        completion.wait()
+        assert second_queued.is_set()
+    finally:
+        release_first.set()
+        first_started.set()
+        dispatcher.stop_accepting()
+        _join(first)
+        _join(second)
     assert results == {"first": "first", "second": "second"}
 
 
 def test_queued_callable_runs_on_dispatcher_thread():
-    app = _app()
+    _app()
     dispatcher = GuiDispatcher()
     identity = []
-    thread = threading.Thread(
-        target=lambda: dispatcher.submit(
+    thread, completion = _completion_thread(
+        lambda: dispatcher.submit(
             lambda: identity.append(
                 QtCore.QThread.currentThread() == dispatcher.thread()
             ),
-            1.0,
+            None,
         )
     )
     thread.start()
-    _process_until(app, lambda: not thread.is_alive())
-    thread.join(timeout=0.2)
+    try:
+        completion.wait()
+    finally:
+        dispatcher.stop_accepting()
+        _join(thread)
     assert identity == [True]
 
 
@@ -263,17 +350,28 @@ def test_timeout_before_start_is_skipped_when_callback_arrives_later():
     dispatcher = GuiDispatcher()
     executed = []
     errors = []
-    thread = threading.Thread(
-        target=lambda: _capture_error(
-            errors,
-            lambda: dispatcher.submit(lambda: executed.append(True), 0.01),
-        )
-    )
+    finished = threading.Event()
+
+    def submit():
+        try:
+            _capture_error(
+                errors,
+                lambda: dispatcher.submit(lambda: executed.append(True), 0.01),
+            )
+        finally:
+            finished.set()
+
+    thread = threading.Thread(target=submit)
     thread.start()
-    thread.join(timeout=0.2)
-    app.processEvents()
-    assert errors == ["GuiDispatchTimeout"]
-    assert executed == []
+    try:
+        assert finished.wait(30.0)
+        _join(thread)
+        app.processEvents()
+        assert errors == ["GuiDispatchTimeout"]
+        assert executed == []
+    finally:
+        dispatcher.stop_accepting()
+        _join(thread)
 
 
 def _capture_error(errors, callable_):
@@ -284,7 +382,7 @@ def _capture_error(errors, callable_):
 
 
 def test_timeout_after_start_keeps_late_result_on_original_request(monkeypatch):
-    app = _app()
+    _app()
     dispatcher = GuiDispatcher()
     release = threading.Event()
     queued = threading.Event()
@@ -327,13 +425,17 @@ def test_timeout_after_start_keeps_late_result_on_original_request(monkeypatch):
 
     first = threading.Thread(target=submit_first)
     first.start()
-    assert queued.wait(30.0)
+    drained = False
     try:
+        assert queued.wait(30.0)
         dispatcher._drain_one()
+        drained = True
     finally:
         release.set()
-    first.join(timeout=30.0)
-    assert not first.is_alive()
+        started.set()
+        if not drained:
+            dispatcher.stop_accepting()
+        _join(first)
     assert len(errors) == 1
     assert errors[0].timeout_stage == "during_execution"
     assert errors[0].execution_started is True
@@ -341,15 +443,15 @@ def test_timeout_after_start_keeps_late_result_on_original_request(monkeypatch):
     monkeypatch.setattr(dispatcher._core, "_enqueue", original_enqueue)
 
     second = []
-    thread = threading.Thread(
-        target=lambda: second.append(dispatcher.submit(lambda: "second", None))
+    thread, completion = _completion_thread(
+        lambda: second.append(dispatcher.submit(lambda: "second", None))
     )
     thread.start()
     try:
-        _process_until(app, lambda: not thread.is_alive(), timeout=30.0)
+        completion.wait()
     finally:
         dispatcher.stop_accepting()
-        thread.join(timeout=30.0)
+        _join(thread)
     assert late_executed == ["late"]
     assert second == ["second"]
 
@@ -406,11 +508,17 @@ def test_running_timeout_rejects_new_work_until_original_request_finishes(monkey
     second = threading.Thread(target=submit_second)
     first.start()
     second.start()
+    drained = False
     try:
         assert queued.wait(30.0)
         dispatcher._drain_one()
+        drained = True
     finally:
         release.set()
+        started.set()
+        if not drained:
+            first_finished.set()
+            dispatcher.stop_accepting()
         first.join(timeout=30.0)
         second.join(timeout=30.0)
 
@@ -460,7 +568,7 @@ def test_drain_defers_while_mouse_button_held(monkeypatch):
     # Clear the drag and drain again — request must complete.
     fake_app._mouse = getattr(QtCore.Qt, "NoButton", 0)
     dispatcher._drain_one()
-    thread.join(timeout=0.5)
+    _join(thread)
     assert result == ["should-wait"]
     assert dispatcher.pending_count == 0
 
@@ -495,7 +603,7 @@ def test_drain_defers_while_popup_or_modal_is_active(monkeypatch):
 
     fake_app._modal = None
     dispatcher._drain_one()
-    thread.join(timeout=0.5)
+    _join(thread)
     assert result == ["popup-blocked"]
 
 
@@ -520,7 +628,7 @@ def test_drain_ignores_stale_invisible_popup_or_modal(monkeypatch):
 
     thread, result = _queue_one(dispatcher, value="not-blocked")
     dispatcher._drain_one()
-    thread.join(timeout=0.5)
+    _join(thread)
 
     assert result == ["not-blocked"]
     assert dispatcher.pending_count == 0
@@ -545,7 +653,7 @@ def test_drain_runs_immediately_when_no_mouse_popup_or_modal(monkeypatch):
 
     thread, result = _queue_one(dispatcher, value="now")
     dispatcher._drain_one()
-    thread.join(timeout=0.5)
+    _join(thread)
     assert result == ["now"]
     single_shot.assert_not_called()
 
@@ -576,6 +684,6 @@ def test_deferred_drag_request_is_not_lost_across_multiple_busy_drains(monkeypat
 
     fake_app._mouse = getattr(QtCore.Qt, "NoButton", 0)
     dispatcher._drain_one()
-    thread.join(timeout=0.5)
+    _join(thread)
     assert result == ["once"]
     assert dispatcher.pending_count == 0
