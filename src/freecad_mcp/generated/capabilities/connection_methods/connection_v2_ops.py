@@ -8,6 +8,7 @@ import uuid
 from collections.abc import Iterable, Mapping
 from typing import Any
 
+from freecad_mcp.freecad_client_ops.rpc_invocation_error import RpcInvocationError
 from freecad_mcp.rpc_session import RpcAuthenticationContext, RpcAuthenticationSession
 from freecad_mcp.telemetry.context import get_context
 
@@ -180,9 +181,29 @@ def _invoke_mutation_v2(
         )
         if context is None:
             return None
-        response = conn.invoke_v2(method, params, context, timeout=timeout)
-        return conn._unwrap_v2_response(
-            response,
-            additional_secrets=(context.session_token,),
-        )
+        try:
+            response = conn.invoke_v2(method, params, context, timeout=timeout)
+            if method == "open_document" and isinstance(response, Mapping):
+                outer_id = response.get("request_id", context.request_id)
+                result = response.get("result")
+                inner_id = (
+                    result.get("request_id", context.request_id)
+                    if isinstance(result, Mapping)
+                    else context.request_id
+                )
+                if outer_id != context.request_id or inner_id != context.request_id:
+                    raise ValueError("request correlation mismatch")
+            unwrapped = conn._unwrap_v2_response(
+                response,
+                additional_secrets=(context.session_token,),
+            )
+            if method == "open_document":
+                unwrapped["request_id"] = context.request_id
+            return unwrapped
+        except Exception as exc:
+            if method != "open_document":
+                raise
+            if isinstance(exc, RpcInvocationError) and exc.request_id == context.request_id:
+                raise
+            raise RpcInvocationError(method, exc, request_id=context.request_id) from None
 

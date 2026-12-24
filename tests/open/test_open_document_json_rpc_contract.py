@@ -21,7 +21,9 @@ from freecad_mcp.freecad_client_ops.connection_methods.connection_headers_ops im
 )
 from freecad_mcp.generated.capabilities.register_modules import tools_gui_document_a
 from freecad_mcp.instrumented_server import InstrumentedFastMCP
-from freecad_mcp.instrumented_server_ops.facade_bindings import bind_instrumented_fast_mcp
+from freecad_mcp.instrumented_server_ops.facade_bindings import (
+    bind_instrumented_fast_mcp,
+)
 from freecad_mcp.rpc_session import RpcAuthenticationSession
 
 pytestmark = pytest.mark.unit
@@ -119,7 +121,9 @@ def test_open_document_sends_exact_authenticated_json_rpc_values_to_freecad(monk
     assert request["jsonrpc"] == "2.0"
     assert request["method"] == "invoke_v2"
     envelope = request["params"][0]
-    uuid.UUID(envelope["request_id"])
+    assert uuid.UUID(envelope["request_id"]).version == 5
+    assert result.structuredContent["request_id"] == envelope["request_id"]
+    assert result.structuredContent["data"]["request_id"] == envelope["request_id"]
     assert envelope["protocol_version"] == 2
     assert envelope["session_token"] == "test-session-token"
     assert envelope["method"] == "open_document"
@@ -176,3 +180,60 @@ def test_mcp_schema_rejects_non_string_before_json_rpc(monkeypatch):
     result = _invoke_registered(monkeypatch, transport, arguments)
     assert result.isError is True
     assert transport.requests == []
+
+
+def test_gui_timeout_preserves_envelope_request_id(monkeypatch):
+    transport = _RecordingFreeCADTransport({
+        "success": False,
+        "error_code": "GUI_TIMEOUT_DURING_EXECUTION",
+        "error": "The GUI call timed out",
+        "execution_started": True,
+        "completion_uncertain": True,
+        "timeout_stage": "during_execution",
+    })
+    result = _invoke_registered(monkeypatch, transport, {"path": "C:/models/part.FCStd"})
+    envelope_id = transport.requests[0][1]["params"][0]["request_id"]
+    assert result.isError
+    assert result.structuredContent["request_id"] == envelope_id
+    assert result.structuredContent["data"]["request_id"] == envelope_id
+    assert result.structuredContent["data"]["outcome"] == "uncertain"
+    assert result.structuredContent["data"]["retry_safe"] is False
+
+
+
+@pytest.mark.parametrize("kind", ["lost", "malformed", "remote", "inner", "outer"])
+def test_transport_failure_or_mismatch_keeps_actual_envelope_id(monkeypatch, kind):
+    wrong_id = str(uuid.uuid4())
+
+    class Reply(_RecordingFreeCADTransport):
+        def request(self, path, payload, headers):
+            if kind in {"lost", "remote"}:
+                request = json.loads(payload)
+                self.requests.append((path, request, dict(headers)))
+                if kind == "lost":
+                    raise TimeoutError("synthetic-secret-sentinel")
+                body = {"jsonrpc": "2.0", "id": request["id"],
+                        "error": {"code": -32000, "message": "synthetic-secret-sentinel"}}
+                return 200, {JSON_RPC_PROTOCOL_HEADER.lower(): (JSON_RPC_PROTOCOL_VALUE,)}, json.dumps(body).encode()
+            status, response_headers, response_body = super().request(path, payload, headers)
+            decoded = json.loads(response_body)
+            if kind == "inner":
+                decoded["result"]["result"]["request_id"] = wrong_id
+            elif kind == "outer":
+                decoded["result"]["request_id"] = wrong_id
+            return status, response_headers, json.dumps(decoded).encode()
+
+    transport = Reply(123) if kind == "malformed" else Reply()
+    result = _invoke_registered(monkeypatch, transport, {"path": "C:/models/part.FCStd"})
+    request = transport.requests[0][1]
+    actual = request["params"][0]["request_id"]
+    if kind == "remote":
+        assert str(request["id"]) != actual
+    assert result.isError
+    assert result.structuredContent["request_id"] == actual
+    assert result.structuredContent["data"]["request_id"] == actual
+    assert result.structuredContent["data"]["outcome"] == "uncertain"
+    assert result.structuredContent["data"]["retry_safe"] is False
+    assert wrong_id not in repr(result)
+    assert "synthetic-secret-sentinel" not in repr(result)
+    assert "test-session-token" not in repr(result)

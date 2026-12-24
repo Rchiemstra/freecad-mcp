@@ -192,10 +192,12 @@ def test_open_document_invoke_v2_envelope_binds_runtime_id(monkeypatch) -> None:
 
     result = conn.open_document("C:/tmp/demo.FCStd")
 
-    assert result == {"ok": True, "document": "Demo"}
+    assert result["ok"] is True
+    assert result["document"] == "Demo"
     assert captured["method"] == "open_document"
     envelope = captured["envelope"]
     assert isinstance(envelope, dict)
+    assert result["request_id"] == envelope["request_id"]
     assert envelope["mcp_runtime_id"] == runtime_id
 
     class _RuntimeBindingManager:
@@ -236,6 +238,7 @@ def test_open_document_without_session_does_not_call_plain_rpc(monkeypatch) -> N
     assert "auth_secret_file" in result["error"]
     assert "scripts/setup_isolated_profile.py" in result["error"]
     assert "doc/isolated-instance.md" in result["error"]
+    assert "request_id" not in result
     parsed = parse_open_document_response(result)
     assert parsed["error_code"] == "LEASE_PROTOCOL_REQUIRED"
     assert parsed["outcome"] == "rejected"

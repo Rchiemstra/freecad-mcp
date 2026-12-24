@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Literal, NewType, NotRequired, Protocol, TypedDict
@@ -58,6 +59,7 @@ class OpenDocumentRequest:
 class OpenDocumentSuccess(TypedDict):
     """Only response shape that may become outward MCP success."""
 
+    request_id: NotRequired[str]
     contract_version: Literal[1]
     success: Literal[True]
     ok: Literal[True]
@@ -70,6 +72,7 @@ class OpenDocumentSuccess(TypedDict):
 class OpenDocumentFailure(TypedDict):
     """A proven rejection or successful rollback."""
 
+    request_id: NotRequired[str]
     contract_version: Literal[1]
     success: Literal[False]
     ok: Literal[False]
@@ -90,6 +93,7 @@ class OpenDocumentFailure(TypedDict):
 class OpenDocumentCompensated(TypedDict):
     """A failed operation whose side effects were compensated."""
 
+    request_id: NotRequired[str]
     contract_version: Literal[1]
     success: Literal[False]
     ok: Literal[False]
@@ -107,6 +111,7 @@ class OpenDocumentCompensated(TypedDict):
 class OpenDocumentUncertain(TypedDict):
     """A non-success result whose model state makes automatic retry unsafe."""
 
+    request_id: NotRequired[str]
     contract_version: Literal[1]
     success: Literal[False]
     ok: Literal[False]
@@ -127,6 +132,7 @@ OpenDocumentResult = OpenDocumentSuccess | OpenDocumentFailure | OpenDocumentCom
 _CORE_KEYS = frozenset(
     {
         "contract_version",
+        "request_id",
         "success",
         "ok",
         "outcome",
@@ -371,6 +377,25 @@ def _valid_uncertain(response: dict[str, object]) -> bool:
     )
 
 
+def _canonical_request_id(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = uuid.UUID(value)
+    except (ValueError, AttributeError):
+        return None
+    return str(parsed) if parsed.int else None
+
+
+def _with_request_id(
+    result: OpenDocumentResult, response: dict[str, object]
+) -> OpenDocumentResult:
+    request_id = _canonical_request_id(response.get("request_id"))
+    if request_id is not None:
+        result["request_id"] = request_id
+    return result
+
+
 def _invalid_response(response: dict[str, object]) -> OpenDocumentUncertain:
     committed = response.get("committed") is True or response.get("native_status") == "Committed"
     rollback_failed = (
@@ -385,12 +410,22 @@ def _invalid_response(response: dict[str, object]) -> OpenDocumentUncertain:
         if rollback_failed
         else "INVALID_OPEN_DOCUMENT_RESPONSE"
     )
-    return make_open_document_uncertain(
+    safe_response = dict(response)
+    if (
+        "request_id" in safe_response
+        and _canonical_request_id(safe_response["request_id"]) is None
+    ):
+        safe_response.pop("request_id")
+    result = make_open_document_uncertain(
         code,
         "open_document returned an invalid contract response; document state requires reconciliation",
         committed=True if committed else None,
-        diagnostics={"response": response},
+        diagnostics={"response": safe_response},
     )
+    request_id = _canonical_request_id(response.get("request_id"))
+    if request_id is not None:
+        result["request_id"] = request_id
+    return result
 
 
 def parse_open_document_response(raw_response: object) -> OpenDocumentResult:
@@ -402,6 +437,8 @@ def parse_open_document_response(raw_response: object) -> OpenDocumentResult:
             "open_document returned a non-object response",
             committed=None,
         )
+    if "request_id" in response and _canonical_request_id(response["request_id"]) is None:
+        return _invalid_response(response)
     version = response.get("contract_version")
     details = _response_details(response)
     if type(version) is not int or version != OPEN_DOCUMENT_CONTRACT_VERSION or details is None:
@@ -415,7 +452,9 @@ def parse_open_document_response(raw_response: object) -> OpenDocumentResult:
         and document_name.strip()
         and isinstance(path, str)
     ):
-        return make_open_document_success(DocumentName(document_name), path)
+        return _with_request_id(
+            make_open_document_success(DocumentName(document_name), path), response
+        )
 
     error_code = response.get("error_code")
     error = response.get("error")
@@ -429,18 +468,23 @@ def parse_open_document_response(raw_response: object) -> OpenDocumentResult:
         and "document_name" not in response and "path" not in response
     ):
         if _valid_rejection(response):
-            return make_open_document_failure(
+            return _with_request_id(make_open_document_failure(
                 error_code,
                 error,
                 retry_safe=response["retry_safe"] is True,
                 **details,
-            )
+            ), response)
         if _valid_compensated(response):
-            return make_open_document_compensated(error_code, error, **details)
+            return _with_request_id(
+                make_open_document_compensated(error_code, error, **details), response
+            )
         if _valid_uncertain(response):
             committed = response["committed"]
             assert committed is None or isinstance(committed, bool)
-            return make_open_document_uncertain(error_code, error, committed=committed, **details)
+            return _with_request_id(
+                make_open_document_uncertain(error_code, error, committed=committed, **details),
+                response,
+            )
     return _invalid_response(response)
 
 

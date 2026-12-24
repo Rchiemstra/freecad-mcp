@@ -8,10 +8,12 @@ from mcp.types import CallToolResult
 
 from ..._shared.protocol.open_document_contract import (
     PathName,
+    _canonical_request_id,
     make_open_document_uncertain,
     parse_open_document_response,
 )
 from ...freecad_client import FreeCADConnection
+from ...freecad_client_ops.rpc_invocation_error import RpcInvocationError
 from ...responses.tool_results import tool_fail, tool_ok
 
 
@@ -23,9 +25,13 @@ def open_document_operation(
     except Exception as exc:
         raw_result = make_open_document_uncertain(
             "OPEN_DOCUMENT_TRANSPORT_UNCERTAIN",
-            f"open_document response unavailable: {exc}",
+            "open_document response unavailable. Document state requires reconciliation.",
             committed=None,
         )
+        if isinstance(exc, RpcInvocationError):
+            request_id = _canonical_request_id(exc.request_id)
+            if request_id is not None:
+                raw_result["request_id"] = request_id
     result = parse_open_document_response(raw_result)
     structured = dict(result)
     if result["success"] is False:
