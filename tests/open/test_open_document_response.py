@@ -8,7 +8,8 @@ from types import SimpleNamespace
 import pytest
 
 from freecad_mcp._shared.protocol.open_document_contract import (
-    DocumentName, PathName,
+    DocumentName,
+    PathName,
     make_open_document_failure,
     make_open_document_success,
     make_open_document_uncertain,
@@ -97,3 +98,69 @@ def test_transport_failure_preserves_unknown_model_state():
     data = response.structuredContent["data"]
     assert data["outcome"] == "uncertain"
     assert data["retry_safe"] is False
+
+
+@pytest.mark.parametrize("raw", [
+    _success(),
+    make_open_document_failure("INVALID_ARGUMENT", "bad"),
+    make_open_document_uncertain("STATE_UNKNOWN", "unknown", committed=None),
+    {"contract_version": 1, "success": False, "ok": False,
+     "outcome": "compensated", "committed": False, "retry_safe": False,
+     "error_code": "FAILED", "error": "rolled back"},
+])
+def test_contract_preserves_request_id_on_each_outcome(raw):
+    request_id = "b090256b-beb6-4f06-9204-89cb7cbd94b5"
+    result = parse_open_document_response(dict(raw, request_id=request_id))
+    assert result["request_id"] == request_id
+    assert "request_id" not in result.get("diagnostics", {})
+    assert result["outcome"] == raw["outcome"]
+
+
+@pytest.mark.parametrize("bad_id", [None, "synthetic-secret-sentinel", 12, "00000000-0000-0000-0000-000000000000"])
+def test_invalid_request_id_fails_closed_without_echo(bad_id):
+    result = parse_open_document_response(dict(_success(), request_id=bad_id))
+    assert result["outcome"] == "uncertain"
+    assert result["retry_safe"] is False
+    assert "request_id" not in result
+    assert "synthetic-secret-sentinel" not in repr(result)
+
+
+def test_unknown_error_does_not_invent_id_or_echo_secrets():
+    def fail(*_args, **_kwargs):
+        raise RuntimeError("synthetic-secret-sentinel")
+    response = open_document_operation(SimpleNamespace(open_document=fail), "part.FCStd")
+    assert response.isError
+    assert "request_id" not in response.structuredContent["data"]
+    assert "synthetic-secret-sentinel" not in repr(response)
+
+
+def test_invalid_exception_request_id_is_not_exposed():
+    from freecad_mcp.freecad_client_ops.rpc_invocation_error import RpcInvocationError
+
+    def fail(*_args, **_kwargs):
+        raise RpcInvocationError("open_document", TimeoutError(),
+                                 request_id="synthetic-secret-sentinel")
+    response = open_document_operation(SimpleNamespace(open_document=fail), "part.FCStd")
+    assert response.isError
+    assert "request_id" not in response.structuredContent["data"]
+    assert "synthetic-secret-sentinel" not in repr(response)
+
+
+
+def test_existing_correlated_invocation_error_is_preserved():
+    from freecad_mcp.freecad_client_ops.rpc_invocation_error import RpcInvocationError
+    from freecad_mcp.generated.capabilities.connection_methods.connection_v2_ops import (
+        _invoke_mutation_v2,
+    )
+
+    request_id = "b090256b-beb6-4f06-9204-89cb7cbd94b5"
+    error = RpcInvocationError("open_document", TimeoutError(), request_id=request_id)
+    def fail(*_args, **_kwargs):
+        raise error
+    conn = SimpleNamespace(
+        _build_v2_context=lambda **_: SimpleNamespace(request_id=request_id),
+        invoke_v2=fail,
+    )
+    with pytest.raises(RpcInvocationError) as caught:
+        _invoke_mutation_v2(conn, "open_document", {}, request_id=request_id)
+    assert caught.value is error
