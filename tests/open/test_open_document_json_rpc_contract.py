@@ -25,6 +25,8 @@ from freecad_mcp.instrumented_server_ops.facade_bindings import (
     bind_instrumented_fast_mcp,
 )
 from freecad_mcp.rpc_session import RpcAuthenticationSession
+from freecad_mcp.telemetry import writer as telemetry_writer
+from freecad_mcp.telemetry.context import bind_context
 
 pytestmark = pytest.mark.unit
 _DEFAULT_RESPONSE = object()
@@ -202,8 +204,11 @@ def test_gui_timeout_preserves_envelope_request_id(monkeypatch):
 
 
 @pytest.mark.parametrize("kind", ["lost", "malformed", "remote", "inner", "outer"])
-def test_transport_failure_or_mismatch_keeps_actual_envelope_id(monkeypatch, kind):
+def test_transport_failure_or_mismatch_keeps_actual_envelope_id(monkeypatch, tmp_path, kind):
     wrong_id = str(uuid.uuid4())
+    telemetry_path = tmp_path / "telemetry.jsonl"
+    writer = telemetry_writer.TelemetryWriter(telemetry_path, enabled=True)
+    monkeypatch.setattr(telemetry_writer, "_DEFAULT_WRITER", writer)
 
     class Reply(_RecordingFreeCADTransport):
         def request(self, path, payload, headers):
@@ -224,7 +229,8 @@ def test_transport_failure_or_mismatch_keeps_actual_envelope_id(monkeypatch, kin
             return status, response_headers, json.dumps(decoded).encode()
 
     transport = Reply(123) if kind == "malformed" else Reply()
-    result = _invoke_registered(monkeypatch, transport, {"path": "C:/models/part.FCStd"})
+    with bind_context(request_id="outer-context-id", execution_id="outer-execution-id"):
+        result = _invoke_registered(monkeypatch, transport, {"path": "C:/models/part.FCStd"})
     request = transport.requests[0][1]
     actual = request["params"][0]["request_id"]
     if kind == "remote":
@@ -237,3 +243,36 @@ def test_transport_failure_or_mismatch_keeps_actual_envelope_id(monkeypatch, kin
     assert wrong_id not in repr(result)
     assert "synthetic-secret-sentinel" not in repr(result)
     assert "test-session-token" not in repr(result)
+    events = [json.loads(line) for line in telemetry_path.read_text().splitlines()]
+    mismatches = [event for event in events if event.get("error_code") == "REQUEST_ID_MISMATCH"]
+    assert len(mismatches) == (1 if kind in {"inner", "outer"} else 0)
+    if mismatches:
+        event = mismatches[0]
+        assert event["source"] == "rpc_client"
+        assert event["event"] == "rpc_invocation_failed"
+        assert event["status"] == "failed"
+        assert event["payload"] == {"method": "open_document", "exception_type": "ValueError"}
+        rendered = json.dumps(event)
+        for secret in (actual, wrong_id, "outer-context-id", "outer-execution-id", "test-session-token"):
+            assert secret not in rendered
+
+
+def test_public_request_id_is_forwarded_and_invalid_id_is_refused(monkeypatch):
+    request_id = str(uuid.uuid4())
+    transport = _RecordingFreeCADTransport()
+    result = _invoke_registered(monkeypatch, transport, {
+        "path": "C:/models/part.FCStd", "module": "Import", "request_id": request_id,
+    })
+    assert result.isError is False
+    envelope = transport.requests[0][1]["params"][0]
+    assert envelope["request_id"] == request_id
+    assert envelope["params"] == {"path": "C:/models/part.FCStd", "module": "Import"}
+    assert result.structuredContent["request_id"] == request_id
+
+    transport = _RecordingFreeCADTransport()
+    result = _invoke_registered(monkeypatch, transport, {
+        "path": "C:/models/part.FCStd", "request_id": "invalid",
+    })
+    assert result.isError
+    assert result.structuredContent["error_code"] == "INVALID_ARGUMENT"
+    assert transport.requests == []

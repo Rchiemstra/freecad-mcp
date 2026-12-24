@@ -10,7 +10,8 @@ from typing import Any
 
 from freecad_mcp.freecad_client_ops.rpc_invocation_error import RpcInvocationError
 from freecad_mcp.rpc_session import RpcAuthenticationContext, RpcAuthenticationSession
-from freecad_mcp.telemetry.context import get_context
+from freecad_mcp.telemetry import emit_event
+from freecad_mcp.telemetry.context import bind_context, get_context
 
 logger = logging.getLogger("FreeCADMCPserver")
 
@@ -192,7 +193,14 @@ def _invoke_mutation_v2(
                     else context.request_id
                 )
                 if outer_id != context.request_id or inner_id != context.request_id:
-                    raise ValueError("request correlation mismatch")
+                    error = ValueError("request correlation mismatch")
+                    with bind_context(request_id="", execution_id=""):
+                        emit_event(
+                            "rpc_client", "rpc_invocation_failed", status="failed",
+                            error_code="REQUEST_ID_MISMATCH",
+                            payload={"method": method, "exception_type": type(error).__name__},
+                        )
+                    raise error
             unwrapped = conn._unwrap_v2_response(
                 response,
                 additional_secrets=(context.session_token,),
