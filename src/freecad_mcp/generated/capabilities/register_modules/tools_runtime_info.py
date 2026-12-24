@@ -43,6 +43,7 @@ _RPC_V2_ONLY_TOOLS = frozenset(
         "get_report_view",
         "get_request_status",
         "get_selection",
+        "get_view",
         "open_document",
         "redo",
         "refresh_view",

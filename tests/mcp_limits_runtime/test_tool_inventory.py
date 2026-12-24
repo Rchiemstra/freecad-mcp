@@ -42,7 +42,8 @@ def test_registered_tool_names_are_sorted_and_include_v2_gate_subset(server_modu
 
     assert registered
     assert registered == sorted(registered)
-    assert len(_RPC_V2_ONLY_TOOLS) == 21
+    assert len(_RPC_V2_ONLY_TOOLS) == 22
+    assert "get_view" in _RPC_V2_ONLY_TOOLS
 
     registered_gate = sorted(set(registered).intersection(_RPC_V2_ONLY_TOOLS))
     expected_registered_gate = sorted(

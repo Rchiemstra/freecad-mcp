@@ -7,17 +7,25 @@ from typing import Any
 logger = logging.getLogger("FreeCADMCPserver")
 
 
-def _screenshot_from_routed(routed: Any) -> str | None:
+def _screenshot_from_routed(routed: Any) -> str | dict[str, Any] | None:
     if isinstance(routed, str):
         return routed
     if not isinstance(routed, dict):
         return None
-    if routed.get("success") is False:
-        return None
+    if (
+        routed.get("success") is False
+        or routed.get("ok") is False
+        or (routed.get("error") and routed.get("success") is not True)
+    ):
+        return routed
     for key in ("screenshot", "image", "result", "data"):
         value = routed.get(key)
         if isinstance(value, str):
             return value
+        if isinstance(value, dict):
+            result = _screenshot_from_routed(value)
+            if result is not None:
+                return result
     return None
 
 
@@ -30,7 +38,7 @@ def get_active_screenshot(
     focus_objects: list[str] | None = None,
     yaw_deg: float | None = None,
     document: str | None = None,
-) -> str | None:
+) -> str | dict[str, Any] | None:
     params: dict[str, Any] = {
         "view_name": view_name,
         "width": width,
@@ -42,17 +50,16 @@ def get_active_screenshot(
     if document:
         # Render this document's view rather than the GUI's active one.
         params["document"] = document
-    routed = conn._invoke_mutation_v2(
-        "get_active_screenshot",
-        params,
-        operation_name="Get active screenshot",
-    )
-    if routed is not None:
-        # Never fall through to plain RPC once the v2 lane was entered —
-        # that would bypass session recovery.
-        return _screenshot_from_routed(routed)
     try:
-        return conn.server.get_active_screenshot(
+        routed = conn._invoke_mutation_v2(
+            "get_active_screenshot",
+            params,
+            operation_name="Get active screenshot",
+        )
+        if routed is not None:
+            # Never bypass v2 session recovery by falling through to plain RPC.
+            return _screenshot_from_routed(routed)
+        result = conn.server.get_active_screenshot(
             view_name,
             width,
             height,
@@ -61,9 +68,20 @@ def get_active_screenshot(
             yaw_deg,
             *((document,) if document else ()),
         )
+        return _screenshot_from_routed(result)
     except Exception as e:
-        logger.error(f"Error getting screenshot: {e}")
-        return None
+        logger.error("Error getting screenshot: %s", e)
+        code = (
+            getattr(e, "semantic_code", None)
+            or getattr(e, "code", None)
+            or getattr(e, "faultCode", None)
+        )
+        return {
+            "success": False,
+            "error": str(e),
+            "error_code": str(code) if code is not None else type(e).__name__.upper(),
+        }
+
 
 
 def capture_view_sequence(

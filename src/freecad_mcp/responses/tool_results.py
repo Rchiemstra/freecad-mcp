@@ -121,10 +121,10 @@ def tool_fail(
 
 def add_screenshot_if_available(
     response: CallToolResult,
-    screenshot: str | None,
+    screenshot: str | dict[str, Any] | None,
     only_text_feedback: bool,
 ) -> CallToolResult:
-    if only_text_feedback or screenshot is None or response.isError:
+    if only_text_feedback or not isinstance(screenshot, str) or not screenshot or response.isError:
         return response
     content = list(response.content)
     content.append(ImageContent(type="image", data=screenshot, mimeType="image/png"))
@@ -133,6 +133,13 @@ def add_screenshot_if_available(
         structuredContent=response.structuredContent,
         isError=response.isError,
     )
+
+
+def screenshot_error_message(screenshot: dict[str, Any]) -> str:
+    error = screenshot.get("error")
+    if isinstance(error, Mapping):
+        error = error.get("message")
+    return str(error or screenshot.get("message") or "Screenshot capture failed")
 
 
 def capture_read_screenshot(
@@ -157,9 +164,12 @@ def capture_read_screenshot(
         return None
     if isinstance(screenshot, str) and screenshot:
         return screenshot
-    structured["screenshot_warning"] = (
-        "Screenshot unavailable: the view did not return an image"
+    reason = (
+        screenshot_error_message(screenshot)
+        if isinstance(screenshot, dict)
+        else "the view did not return an image"
     )
+    structured["screenshot_warning"] = f"Screenshot unavailable: {reason}"
     return None
 
 
@@ -192,8 +202,10 @@ def capture_committed_screenshot(
     structured["screenshot_ms"] = round((time.monotonic() - started) * 1000.0, 3)
     if isinstance(screenshot, str) and screenshot:
         return screenshot
-    structured.setdefault(
-        "presentation_warning",
-        "Screenshot capture returned no image after the feature committed.",
+    message = (
+        f"Screenshot capture failed: {screenshot_error_message(screenshot)}"
+        if isinstance(screenshot, dict)
+        else "Screenshot capture returned no image after the feature committed."
     )
+    structured.setdefault("presentation_warning", message)
     return None
