@@ -5,7 +5,6 @@ from __future__ import annotations
 import ast
 import inspect
 import threading
-import time
 from pathlib import Path
 from typing import Any
 
@@ -51,17 +50,35 @@ class _Harness:
         )
 
 
-def _wait_until(predicate, timeout: float = 1.0) -> None:
-    deadline = time.monotonic() + timeout
-    while not predicate() and time.monotonic() < deadline:
-        time.sleep(0.001)
-    assert predicate()
+def _track_queue(core: GuiDispatchCore) -> threading.Event:
+    queued = threading.Event()
+    original = core._enqueue
+
+    def enqueue(request):
+        wake = original(request)
+        queued.set()
+        return wake
+
+    core._enqueue = enqueue
+    return queued
+
+
+def _join(thread: threading.Thread) -> None:
+    thread.join(timeout=30.0)
+    assert not thread.is_alive()
+
+
+def _stop_and_join(core: GuiDispatchCore, *threads: threading.Thread) -> None:
+    if any(thread.is_alive() for thread in threads):
+        core.stop_accepting()
+    for thread in threads:
+        _join(thread)
 
 
 def _capture(target, results: list[Any], errors: list[BaseException]) -> None:
     try:
         results.append(target())
-    except BaseException as exc:
+    except BaseException as exc:  # noqa: BLE001 - tests assert control exceptions
         errors.append(exc)
 
 
@@ -73,29 +90,35 @@ def test_off_owner_fifo_runs_exactly_once_on_injected_owner() -> None:
     results: list[int] = []
     errors: list[BaseException] = []
     threads = []
+    queued = _track_queue(core)
 
-    for value in range(3):
-        thread = threading.Thread(
-            target=_capture,
-            args=(
-                lambda item=value: core.submit(
-                    lambda: execution.append((item, threading.get_ident())) or item,
-                    1.0,
+    try:
+        for value in range(3):
+            queued.clear()
+            thread = threading.Thread(
+                target=_capture,
+                args=(
+                    lambda item=value: core.submit(
+                        lambda: execution.append(
+                            (item, threading.get_ident())
+                        )
+                        or item,
+                        None,
+                    ),
+                    results,
+                    errors,
                 ),
-                results,
-                errors,
-            ),
-        )
-        thread.start()
-        threads.append(thread)
-        _wait_until(lambda expected=value + 1: core.pending_count == expected)
+            )
+            thread.start()
+            threads.append(thread)
+            assert queued.wait(30.0)
 
-    assert all(thread.is_alive() for thread in threads)
-    for remaining in (2, 1, 0):
-        core.drain_one()
-        assert core.pending_count == remaining
-    for thread in threads:
-        thread.join(timeout=1.0)
+        assert all(thread.is_alive() for thread in threads)
+        for remaining in (2, 1, 0):
+            core.drain_one()
+            assert core.pending_count == remaining
+    finally:
+        _stop_and_join(core, *threads)
 
     assert errors == []
     assert sorted(results) == [0, 1, 2]
@@ -125,21 +148,24 @@ def test_drain_does_not_run_the_next_request_from_inside_the_current_one() -> No
         return "second"
 
     threads = []
-    for callback in (first, second):
-        thread = threading.Thread(
-            target=_capture,
-            args=(lambda cb=callback: core.submit(cb, 1.0), results, errors),
-        )
-        thread.start()
-        threads.append(thread)
-        _wait_until(lambda expected=len(threads): core.pending_count == expected)
+    queued = _track_queue(core)
+    try:
+        for callback in (first, second):
+            queued.clear()
+            thread = threading.Thread(
+                target=_capture,
+                args=(lambda cb=callback: core.submit(cb, None), results, errors),
+            )
+            thread.start()
+            threads.append(thread)
+            assert queued.wait(30.0)
 
-    core.drain_one()
-    assert order == ["first-start", "first-end"]
+        core.drain_one()
+        assert order == ["first-start", "first-end"]
 
-    core.drain_one()
-    for thread in threads:
-        thread.join(timeout=1.0)
+        core.drain_one()
+    finally:
+        _stop_and_join(core, *threads)
 
     assert errors == []
     assert order == ["first-start", "first-end", "second"]
@@ -158,31 +184,34 @@ def test_off_owner_drain_is_rejected_without_executing_or_losing_work() -> None:
         args=(
             lambda: core.submit(
                 lambda: executed.append(threading.get_ident()) or 7,
-                1.0,
+                None,
             ),
             results,
             submit_errors,
         ),
     )
+    queued = _track_queue(core)
     submitter.start()
-    _wait_until(lambda: core.pending_count == 1)
+    try:
+        assert queued.wait(30.0)
 
-    drain_errors: list[BaseException] = []
-    off_owner = threading.Thread(
-        target=_capture,
-        args=(core.drain_one, [], drain_errors),
-    )
-    off_owner.start()
-    off_owner.join(timeout=1.0)
+        drain_errors: list[BaseException] = []
+        off_owner = threading.Thread(
+            target=_capture,
+            args=(core.drain_one, [], drain_errors),
+        )
+        off_owner.start()
+        _join(off_owner)
 
-    assert len(drain_errors) == 1
-    assert type(drain_errors[0]) is GuiDispatchError
-    assert "owner thread" in str(drain_errors[0])
-    assert executed == []
-    assert core.pending_count == 1
+        assert len(drain_errors) == 1
+        assert type(drain_errors[0]) is GuiDispatchError
+        assert "owner thread" in str(drain_errors[0])
+        assert executed == []
+        assert core.pending_count == 1
 
-    core.drain_one()
-    submitter.join(timeout=1.0)
+        core.drain_one()
+    finally:
+        _stop_and_join(core, submitter)
     assert submit_errors == []
     assert results == [7]
     assert executed == [harness.owner]
@@ -193,13 +222,13 @@ def test_direct_owner_submit_and_task_error_share_stable_surface() -> None:
     harness = _Harness()
     core = harness.core(emit_telemetry=lambda *_args, **_kwargs: 1 / 0)
 
-    assert core.submit(lambda: 42, 0.01) == 42
+    assert core.submit(lambda: 42, None) == 42
 
     def fail() -> None:
         raise ValueError("same failure")
 
     with pytest.raises(GuiTaskError) as caught:
-        core.submit(fail, 0.01)
+        core.submit(fail, None)
     assert str(caught.value) == "RPC task raised ValueError: same failure"
     assert caught.value.error_code == "GUI_TASK_FAILED"
 
@@ -219,7 +248,7 @@ def test_telemetry_and_completion_callback_failures_do_not_leak_owner_key() -> N
         args=(
             lambda: core.submit(
                 lambda: "done",
-                1.0,
+                None,
                 session_id="owner",
                 request_id="callback-failure",
                 on_complete=lambda *_args: (_ for _ in ()).throw(
@@ -230,10 +259,13 @@ def test_telemetry_and_completion_callback_failures_do_not_leak_owner_key() -> N
             errors,
         ),
     )
+    queued = _track_queue(core)
     thread.start()
-    _wait_until(lambda: core.pending_count == 1)
-    core.drain_one()
-    thread.join(timeout=1.0)
+    try:
+        assert queued.wait(30.0)
+        core.drain_one()
+    finally:
+        _stop_and_join(core, thread)
 
     assert results == ["done"]
     assert errors == []
@@ -254,7 +286,7 @@ def test_exact_owner_key_cancels_pending_and_runs_callback_before_wake() -> None
         args=(
             lambda: core.submit(
                 lambda: executed.append(True),
-                2.0,
+                None,
                 session_id="owner",
                 request_id="request",
                 on_complete=lambda request_id, outcome: completions.append(
@@ -265,12 +297,16 @@ def test_exact_owner_key_cancels_pending_and_runs_callback_before_wake() -> None
             errors,
         ),
     )
+    queued = _track_queue(core)
     thread.start()
-    _wait_until(lambda: core.pending_count == 1)
+    try:
+        assert queued.wait(30.0)
 
-    assert core.cancel_request("foreign", "request") == "not_queued"
-    assert core.cancel_request("owner", "request") == "cancelled_pending"
-    thread.join(timeout=1.0)
+        assert core.cancel_request("foreign", "request") == "not_queued"
+        assert core.cancel_request("owner", "request") == "cancelled_pending"
+        _join(thread)
+    finally:
+        _stop_and_join(core, thread)
     core.drain_one()
 
     assert executed == []
@@ -296,7 +332,10 @@ def test_timeout_before_execution_removes_request_permanently() -> None:
         ),
     )
     thread.start()
-    thread.join(timeout=1.0)
+    try:
+        _join(thread)
+    finally:
+        _stop_and_join(core, thread)
     core.drain_one()
 
     assert len(errors) == 1 and isinstance(errors[0], GuiDispatchTimeout)
@@ -311,19 +350,31 @@ def test_running_timeout_quarantines_until_late_completion() -> None:
     core = harness.core()
     started = threading.Event()
     release = threading.Event()
+    queued = threading.Event()
     first_errors: list[BaseException] = []
     completions = []
 
+    original_enqueue = core._enqueue
+
+    def enqueue_before_timeout_wait(request):
+        # Exclude queue scheduling from this running-timeout test. The real
+        # short completion wait starts only once the GUI callable is running.
+        request.deadline_at = None
+        should_wake = original_enqueue(request)
+        queued.set()
+        assert started.wait(30.0)
+        return should_wake
+
+    core._enqueue = enqueue_before_timeout_wait
+
     def slow() -> str:
         started.set()
-        release.wait(5.0)
+        assert release.wait(30.0)
         return "late"
 
     submitter = threading.Thread(
         target=_capture,
         args=(
-            # The timeout must outlast the drainer's start on a loaded machine,
-            # so that it expires while slow() runs, not while still queued.
             lambda: core.submit(
                 slow,
                 0.5,
@@ -334,27 +385,36 @@ def test_running_timeout_quarantines_until_late_completion() -> None:
         ),
     )
     submitter.start()
-    _wait_until(lambda: core.pending_count == 1)
 
     def drain_as_owner() -> None:
         harness.owner = threading.get_ident()
         core.drain_one()
 
     drainer = threading.Thread(target=drain_as_owner)
-    drainer.start()
-    assert started.wait(5.0)
-    submitter.join(timeout=5.0)
+    threads = [submitter]
+    try:
+        assert queued.wait(30.0)
+        drainer.start()
+        threads.append(drainer)
+        assert started.wait(30.0)
+        _join(submitter)
 
-    assert len(first_errors) == 1
-    assert isinstance(first_errors[0], GuiDispatchTimeout)
-    assert first_errors[0].error_code == "GUI_TIMEOUT_DURING_EXECUTION"
-    with pytest.raises(GuiBusyAfterTimeout):
-        # Force the admission path even though this test thread owns the harness.
-        core._is_gui_thread = lambda: False
-        core.submit(lambda: None, 0.01)
+        assert len(first_errors) == 1
+        assert isinstance(first_errors[0], GuiDispatchTimeout)
+        assert first_errors[0].error_code == "GUI_TIMEOUT_DURING_EXECUTION"
+        with pytest.raises(GuiBusyAfterTimeout):
+            # Force the admission path even though this test thread owns the harness.
+            core._is_gui_thread = lambda: False
+            core.submit(lambda: None, None)
 
-    release.set()
-    drainer.join(timeout=5.0)
+        release.set()
+        _join(drainer)
+    finally:
+        release.set()
+        started.set()
+        _stop_and_join(core, *threads)
+        core._enqueue = original_enqueue
+
     assert len(completions) == 1
     assert completions[0].late is True
     harness.owner = threading.get_ident()
@@ -363,12 +423,15 @@ def test_running_timeout_quarantines_until_late_completion() -> None:
     errors: list[BaseException] = []
     recovered = threading.Thread(
         target=_capture,
-        args=(lambda: core.submit(lambda: "recovered", 1.0), results, errors),
+        args=(lambda: core.submit(lambda: "recovered", None), results, errors),
     )
+    recovered_queued = _track_queue(core)
     recovered.start()
-    _wait_until(lambda: core.pending_count == 1)
-    core.drain_one()
-    recovered.join(timeout=1.0)
+    try:
+        assert recovered_queued.wait(30.0)
+        core.drain_one()
+    finally:
+        _stop_and_join(core, recovered)
     assert results == ["recovered"]
     assert errors == []
     assert "gui_execution_late_completed" in harness.events
@@ -386,27 +449,33 @@ def test_stop_and_injected_wake_failures_release_all_waiters() -> None:
         )
         for _ in range(2)
     ]
-    for expected, thread in enumerate(threads, start=1):
-        thread.start()
-        _wait_until(lambda count=expected: core.pending_count == count)
-    core.stop_accepting()
-    for thread in threads:
-        thread.join(timeout=1.0)
+    queued = _track_queue(core)
+    try:
+        for thread in threads:
+            queued.clear()
+            thread.start()
+            assert queued.wait(30.0)
+        core.stop_accepting()
+    finally:
+        _stop_and_join(core, *threads)
     assert len(errors) == 2 and all(isinstance(exc, GuiTaskError) for exc in errors)
     assert core.pending_count == 0
 
     rejected: list[BaseException] = []
     thread = threading.Thread(
         target=_capture,
-        args=(lambda: core.submit(lambda: None, 0.1), [], rejected),
+        args=(lambda: core.submit(lambda: None, None), [], rejected),
     )
     thread.start()
-    thread.join(timeout=1.0)
+    try:
+        _join(thread)
+    finally:
+        _stop_and_join(core, thread)
     assert len(rejected) == 1 and isinstance(rejected[0], GuiDispatchError)
 
     owner_executed: list[bool] = []
     with pytest.raises(GuiDispatchError, match="stopping"):
-        core.submit(lambda: owner_executed.append(True), 0.01)
+        core.submit(lambda: owner_executed.append(True), None)
     assert owner_executed == []
 
     broken = harness.core(wake_gui=lambda: (_ for _ in ()).throw(RuntimeError("wake")))
@@ -416,7 +485,10 @@ def test_stop_and_injected_wake_failures_release_all_waiters() -> None:
         args=(lambda: broken.submit(lambda: None, None), [], wake_errors),
     )
     thread.start()
-    thread.join(timeout=1.0)
+    try:
+        _join(thread)
+    finally:
+        _stop_and_join(broken, thread)
     assert len(wake_errors) == 1 and type(wake_errors[0]) is GuiDispatchError
     assert str(wake_errors[0]) == "Could not wake the GUI dispatcher"
     assert wake_errors[0].execution_started is False
@@ -437,10 +509,13 @@ def test_busy_scheduler_failure_cancels_instead_of_stranding_waiter() -> None:
         target=_capture,
         args=(lambda: core.submit(lambda: None, None), [], errors),
     )
+    queued = _track_queue(core)
     thread.start()
-    _wait_until(lambda: core.pending_count == 1)
-    core.drain_one()
-    thread.join(timeout=1.0)
+    try:
+        assert queued.wait(30.0)
+        core.drain_one()
+    finally:
+        _stop_and_join(core, thread)
 
     assert len(errors) == 1 and isinstance(errors[0], GuiTaskError)
     assert core.pending_count == 0
@@ -456,7 +531,7 @@ def test_busy_probe_cannot_requeue_work_after_stop_accepting() -> None:
 
     def blocked_busy() -> bool:
         busy_entered.set()
-        release_busy.wait(1.0)
+        release_busy.wait(30.0)
         return True
 
     core = harness.core(
@@ -468,20 +543,30 @@ def test_busy_probe_cannot_requeue_work_after_stop_accepting() -> None:
         target=_capture,
         args=(lambda: core.submit(lambda: executed.append(True), None), [], errors),
     )
+    queued = _track_queue(core)
     submitter.start()
-    _wait_until(lambda: core.pending_count == 1)
 
     def drain_as_owner() -> None:
         harness.owner = threading.get_ident()
         core.drain_one()
 
     drainer = threading.Thread(target=drain_as_owner)
-    drainer.start()
-    assert busy_entered.wait(1.0)
-    core.stop_accepting()
-    release_busy.set()
-    drainer.join(timeout=1.0)
-    submitter.join(timeout=1.0)
+    drainer_started = False
+    try:
+        assert queued.wait(30.0)
+        drainer.start()
+        drainer_started = True
+        assert busy_entered.wait(30.0)
+        core.stop_accepting()
+        release_busy.set()
+        _join(drainer)
+        _join(submitter)
+    finally:
+        release_busy.set()
+        if drainer_started:
+            _stop_and_join(core, drainer, submitter)
+        else:
+            _stop_and_join(core, submitter)
 
     assert executed == []
     assert scheduled == []
@@ -498,7 +583,7 @@ def test_clear_busy_probe_cannot_start_work_after_stop_accepting() -> None:
 
     def blocked_clear_busy() -> bool:
         busy_entered.set()
-        release_busy.wait(1.0)
+        release_busy.wait(30.0)
         return False
 
     core = harness.core(gui_busy=blocked_clear_busy)
@@ -507,20 +592,30 @@ def test_clear_busy_probe_cannot_start_work_after_stop_accepting() -> None:
         target=_capture,
         args=(lambda: core.submit(lambda: executed.append(True), None), [], errors),
     )
+    queued = _track_queue(core)
     submitter.start()
-    _wait_until(lambda: core.pending_count == 1)
 
     def drain_as_owner() -> None:
         harness.owner = threading.get_ident()
         core.drain_one()
 
     drainer = threading.Thread(target=drain_as_owner)
-    drainer.start()
-    assert busy_entered.wait(1.0)
-    core.stop_accepting()
-    release_busy.set()
-    drainer.join(timeout=1.0)
-    submitter.join(timeout=1.0)
+    drainer_started = False
+    try:
+        assert queued.wait(30.0)
+        drainer.start()
+        drainer_started = True
+        assert busy_entered.wait(30.0)
+        core.stop_accepting()
+        release_busy.set()
+        _join(drainer)
+        _join(submitter)
+    finally:
+        release_busy.set()
+        if drainer_started:
+            _stop_and_join(core, drainer, submitter)
+        else:
+            _stop_and_join(core, submitter)
 
     assert executed == []
     assert core.pending_count == 0
@@ -625,7 +720,7 @@ def test_operational_core_propagates_control_exceptions_and_releases_waiter() ->
     harness = _Harness()
     core = harness.core()
     with pytest.raises(SystemExit):
-        core.submit(lambda: (_ for _ in ()).throw(SystemExit(4)), 0.01)
+        core.submit(lambda: (_ for _ in ()).throw(SystemExit(4)), None)
 
     errors: list[BaseException] = []
     submitter = threading.Thread(
@@ -641,11 +736,15 @@ def test_operational_core_propagates_control_exceptions_and_releases_waiter() ->
             errors,
         ),
     )
+    queued = _track_queue(core)
     submitter.start()
-    _wait_until(lambda: core.pending_count == 1)
-    with pytest.raises(KeyboardInterrupt):
-        core.drain_one()
-    submitter.join(timeout=1.0)
+    try:
+        assert queued.wait(30.0)
+        with pytest.raises(KeyboardInterrupt):
+            core.drain_one()
+        _join(submitter)
+    finally:
+        _stop_and_join(core, submitter)
 
     assert len(errors) == 1 and isinstance(errors[0], GuiTaskError)
     assert "KeyboardInterrupt" in str(errors[0])
@@ -657,15 +756,19 @@ def test_operational_core_propagates_control_exceptions_and_releases_waiter() ->
     recovery = threading.Thread(
         target=_capture,
         args=(
-            lambda: core.submit(lambda: "recovered", 1.0),
+            lambda: core.submit(lambda: "recovered", None),
             recovered,
             recovered_errors,
         ),
     )
+    queued.clear()
     recovery.start()
-    _wait_until(lambda: core.pending_count == 1)
-    core.drain_one()
-    recovery.join(timeout=1.0)
+    try:
+        assert queued.wait(30.0)
+        core.drain_one()
+        _join(recovery)
+    finally:
+        _stop_and_join(core, recovery)
     assert recovered == ["recovered"]
     assert recovered_errors == []
 
@@ -691,23 +794,32 @@ def test_control_exception_wakes_the_next_already_queued_request() -> None:
     second = threading.Thread(
         target=_capture,
         args=(
-            lambda: core.submit(lambda: "second", 1.0),
+            lambda: core.submit(lambda: "second", None),
             second_results,
             second_errors,
         ),
     )
-    first.start()
-    _wait_until(lambda: core.pending_count == 1)
-    second.start()
-    _wait_until(lambda: core.pending_count == 2)
+    queued = _track_queue(core)
+    threads = []
+    try:
+        queued.clear()
+        first.start()
+        threads.append(first)
+        assert queued.wait(30.0)
+        queued.clear()
+        second.start()
+        threads.append(second)
+        assert queued.wait(30.0)
 
-    wakes_before = len(harness.wakes)
-    with pytest.raises(SystemExit):
+        wakes_before = len(harness.wakes)
+        with pytest.raises(SystemExit):
+            core.drain_one()
+        assert len(harness.wakes) == wakes_before + 1
         core.drain_one()
-    assert len(harness.wakes) == wakes_before + 1
-    core.drain_one()
-    first.join(timeout=1.0)
-    second.join(timeout=1.0)
+        _join(first)
+        _join(second)
+    finally:
+        _stop_and_join(core, *threads)
 
     assert len(first_errors) == 1 and isinstance(first_errors[0], GuiTaskError)
     assert second_results == ["second"]
@@ -722,5 +834,5 @@ def test_qt_adapter_preserves_legacy_direct_submit_shape() -> None:
 
     QtCore.QCoreApplication.instance() or QtCore.QCoreApplication([])
     dispatcher = GuiDispatcher()
-    assert dispatcher.submit(lambda: "direct", 0.01) == "direct"
+    assert dispatcher.submit(lambda: "direct", None) == "direct"
     assert dispatcher.pending_count == 0
