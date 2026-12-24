@@ -262,7 +262,11 @@ def _start_rpc_server_locked(
     msg = f"RPC Server started at {actual_host}:{actual_port}."
     if remote_enabled:
         msg += f" Allowed IPs: {allowed_ips}"
-    msg += rpc_v2_initialization_warning
+    if rpc_v2_initialization_warning and profile_id and auth_secret_file:
+        msg += (
+            " WARNING: authenticated RPC protocol v2 is unavailable. "
+            + rpc_v2_initialization_warning
+        )
     return msg
 
 
@@ -386,6 +390,7 @@ def _bind_authenticated_request_runtime(
     manifest,
     actual_endpoint,
     server_started_at,
+    rpc_v2_setup_diagnostic="",
 ) -> None:
     if bridge is None:
         raise RuntimeError("authenticated runtime has no capability bridge")
@@ -394,6 +399,7 @@ def _bind_authenticated_request_runtime(
         runtime_manifest=manifest,
         actual_endpoint=actual_endpoint,
         server_started_at=server_started_at,
+        rpc_v2_setup_diagnostic=rpc_v2_setup_diagnostic,
     )
 
 
@@ -515,6 +521,7 @@ def _compose_runtime(
             manifest=manifest,
             actual_endpoint=actual_endpoint,
             server_started_at=server_started_at,
+            rpc_v2_setup_diagnostic=staged_rpc.staged("rpc_v2_setup_diagnostic") or "",
         )
         authentication_state["apply_deferred"] = staged_rpc.apply_deferred
         return session_manager, warning

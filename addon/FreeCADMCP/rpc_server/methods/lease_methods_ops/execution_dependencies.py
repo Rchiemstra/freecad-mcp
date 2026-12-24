@@ -53,6 +53,7 @@ class ExecutionCollaborators:
     process_started_at: str
     boot_id: str
     profile_fingerprint: str
+    rpc_v2_setup_diagnostic: str = ""
 
     def __post_init__(self) -> None:
         if self.freecad is None:
@@ -139,6 +140,7 @@ class ExecutionCollaborators:
         runtime_manifest: Any,
         actual_endpoint: dict[str, Any],
         server_started_at: str,
+        rpc_v2_setup_diagnostic: str = "",
     ) -> ExecutionCollaborators:
         """Bind late authenticated values before the bridge is published."""
 
@@ -161,6 +163,7 @@ class ExecutionCollaborators:
             and self.runtime_manifest is runtime_manifest
             and self.actual_endpoint is actual_endpoint
             and self.server_started_at == server_started_at
+            and self.rpc_v2_setup_diagnostic == rpc_v2_setup_diagnostic
         ):
             return self
         return replace(
@@ -169,6 +172,7 @@ class ExecutionCollaborators:
             runtime_manifest=runtime_manifest,
             actual_endpoint=actual_endpoint,
             server_started_at=server_started_at,
+            rpc_v2_setup_diagnostic=rpc_v2_setup_diagnostic,
         )
 
     def _without_authenticated_runtime(self) -> ExecutionCollaborators:
@@ -179,6 +183,7 @@ class ExecutionCollaborators:
             and self.runtime_manifest is None
             and self.actual_endpoint is None
             and not self.server_started_at
+            and not self.rpc_v2_setup_diagnostic
         ):
             return self
         return replace(
@@ -187,6 +192,7 @@ class ExecutionCollaborators:
             runtime_manifest=None,
             actual_endpoint=None,
             server_started_at="",
+            rpc_v2_setup_diagnostic="",
         )
 
 

@@ -507,6 +507,7 @@ class FreeCADRPC:
         runtime_manifest,
         actual_endpoint,
         server_started_at,
+        rpc_v2_setup_diagnostic="",
     ) -> None:
         """Complete authenticated execution dependencies before publication."""
 
@@ -516,6 +517,7 @@ class FreeCADRPC:
                 runtime_manifest=runtime_manifest,
                 actual_endpoint=actual_endpoint,
                 server_started_at=server_started_at,
+                rpc_v2_setup_diagnostic=rpc_v2_setup_diagnostic,
             )
         )
 

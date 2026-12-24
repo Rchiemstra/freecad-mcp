@@ -52,6 +52,7 @@ def test_execution_dependency_shape_is_explicit_and_policy_free() -> None:
         "process_started_at",
         "boot_id",
         "profile_fingerprint",
+        "rpc_v2_setup_diagnostic",
     ]
     assert not {
         "dirty_state",

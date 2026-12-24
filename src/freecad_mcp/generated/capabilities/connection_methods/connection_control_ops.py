@@ -5,6 +5,7 @@ import uuid
 from collections.abc import Mapping
 from typing import Any
 
+from freecad_mcp._shared.protocol.public_error import RPC_V2_SETUP_HINT
 from freecad_mcp.freecad_client_ops.rpc_invocation_error import RpcInvocationError
 from freecad_mcp.rpc_session import RpcAuthenticationContext
 
@@ -171,7 +172,7 @@ def _authentication_required(operation: str) -> dict[str, Any]:
     return {
         "success": False,
         "error_code": "RPC_AUTHENTICATION_REQUIRED",
-        "error": f"{operation} requires authenticated RPC v2",
+        "error": f"{operation} requires authenticated RPC v2. " + RPC_V2_SETUP_HINT,
     }
 
 

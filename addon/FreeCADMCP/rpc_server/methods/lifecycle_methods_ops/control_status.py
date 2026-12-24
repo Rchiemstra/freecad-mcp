@@ -5,6 +5,11 @@ import os
 from .control_status_state import inflight_state
 
 try:
+    from ...._shared.protocol.public_error import RPC_V2_PUBLIC_DIAGNOSTICS, RPC_V2_UNAVAILABLE
+except ImportError:
+    from _shared.protocol.public_error import RPC_V2_PUBLIC_DIAGNOSTICS, RPC_V2_UNAVAILABLE
+
+try:
     from build_info import addon_build_id, addon_version, as_dict as addon_build_info
 except ImportError:
     from addon.FreeCADMCP.build_info import (
@@ -92,7 +97,10 @@ def get_instance_info(self):
     try:
         settings = collaborators.load_settings()
     except Exception as exc:
-        return {"ok": False, "error": str(exc)}
+        collaborators.logger.error(
+            "Unable to load RPC settings: %s", collaborators.redact_rpc_diagnostic(exc)
+        )
+        return {"ok": False, "error": "Unable to load RPC settings"}
     try:
         profile_path = collaborators.freecad.getUserAppDataDir()
     except Exception:
@@ -117,6 +125,11 @@ def get_instance_info(self):
         "host": settings.get("rpc_bind_host", "127.0.0.1"),
         "port": settings.get("rpc_port", 9875),
     }
+    setup_diagnostic = getattr(collaborators, "rpc_v2_setup_diagnostic", "")
+    if collaborators.session_manager is not None:
+        setup_diagnostic = ""
+    elif not isinstance(setup_diagnostic, str) or setup_diagnostic not in RPC_V2_PUBLIC_DIAGNOSTICS:
+        setup_diagnostic = RPC_V2_UNAVAILABLE
     return {
         "ok": True,
         "instance_id": profile_id,
@@ -143,6 +156,7 @@ def get_instance_info(self):
         "protocol_versions": [1, 2],
         "protocol_version": 2 if collaborators.session_manager is not None else 1,
         "rpc_v2_session_ready": collaborators.session_manager is not None,
+        "rpc_v2_setup_diagnostic": setup_diagnostic,
         "protocol_features": (
             list(collaborators.runtime_manifest.features)
             if collaborators.runtime_manifest is not None

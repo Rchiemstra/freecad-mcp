@@ -7,6 +7,22 @@ from typing import Any
 
 from .abort_start import abort_rpc_start
 
+try:
+    from ..._shared.protocol.protocol_error import ProtocolError
+except ImportError:
+    from _shared.protocol.protocol_error import ProtocolError
+
+try:
+    from ..._shared.protocol.public_error import (
+        RPC_V2_MISSING_BOTH, RPC_V2_MISSING_PROFILE, RPC_V2_MISSING_SECRET_FILE,
+        RPC_V2_SETUP_CODES, RPC_V2_UNAVAILABLE,
+    )
+except ImportError:
+    from _shared.protocol.public_error import (
+        RPC_V2_MISSING_BOTH, RPC_V2_MISSING_PROFILE, RPC_V2_MISSING_SECRET_FILE,
+        RPC_V2_SETUP_CODES, RPC_V2_UNAVAILABLE,
+    )
+
 logger = logging.getLogger("FreeCADMCP.rpc_server")
 
 
@@ -21,8 +37,16 @@ def initialize_rpc_v2_session(
 ) -> str:
     rpc_mod.rpc_session_manager = None
     rpc_mod.rpc_runtime_manifest = None
+    rpc_mod.rpc_v2_setup_diagnostic = ""
     if not profile_id or not auth_secret_file:
-        return ""
+        if not profile_id and not auth_secret_file:
+            rpc_mod.rpc_v2_setup_diagnostic = RPC_V2_MISSING_BOTH
+        else:
+            rpc_mod.rpc_v2_setup_diagnostic = (
+                RPC_V2_MISSING_PROFILE if not profile_id else RPC_V2_MISSING_SECRET_FILE
+            )
+        return rpc_mod.rpc_v2_setup_diagnostic
+    secret = None
     try:
         secret = rpc_mod.load_profile_secret(auth_secret_file)
         version_parts = list(rpc_mod._freecad_version_parts())
@@ -81,12 +105,24 @@ def initialize_rpc_v2_session(
                 raise
         return ""
     except Exception as exc:
-        logger.error("Could not initialize authenticated RPC v2: %s", exc)
+        public = RPC_V2_UNAVAILABLE
+        if isinstance(exc, ProtocolError) and exc.code in RPC_V2_SETUP_CODES:
+            public = f"{public} ({exc.code})"
+        rpc_mod.rpc_v2_setup_diagnostic = public
+        cause = str(exc)
+        sensitive = [auth_secret_file]
+        if isinstance(secret, bytes):
+            sensitive.extend((str(secret), secret.hex()))
+            try:
+                sensitive.append(secret.decode("utf-8"))
+            except UnicodeDecodeError:
+                pass
+        for value in sensitive:
+            if value:
+                cause = cause.replace(value, "<redacted>")
+        cause = rpc_mod._redact_rpc_diagnostic(cause)
+        logger.error("Could not initialize authenticated RPC v2: %s", cause)
         if authentication_mode == "enforce":
             abort_rpc_start(rpc_mod, close_listener=True)
-            return "RPC Server could not initialize authenticated RPC protocol"
-        return (
-            " WARNING: authenticated RPC protocol v2 is unavailable; "
-            "check profile_instance_id and auth_secret_file "
-            f"({rpc_mod._redact_rpc_diagnostic(exc)})."
-        )
+            return f"RPC Server could not initialize authenticated RPC protocol: {cause}"
+        return f"{public} ({cause})"

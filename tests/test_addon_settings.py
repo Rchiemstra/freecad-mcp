@@ -387,12 +387,10 @@ def test_session_manager_built_when_configured(monkeypatch):
     assert built[0].manifest.protocol_version == 2
 
 
-def test_v2_init_failure_is_visible_in_observe_mode(monkeypatch):
+def test_v2_init_failure_is_visible_in_observe_mode(monkeypatch, caplog):
     rpc_server = _prepare_authenticated_rpc_start(
         monkeypatch,
-        session_manager=lambda **_kwargs: pytest.fail(
-            "SessionManager must not be reached"
-        ),
+        session_manager=lambda **_kwargs: pytest.fail("SessionManager must not be reached"),
     )
     monkeypatch.setattr(
         rpc_server,
@@ -406,8 +404,58 @@ def test_v2_init_failure_is_visible_in_observe_mode(monkeypatch):
 
     assert "WARNING: authenticated RPC protocol v2 is unavailable" in result
     assert "trusted boot identity is unavailable" in result
+    assert "trusted boot identity is unavailable" in caplog.text
     assert "profile_instance_id" in result
+    info = rpc_server._addon_runtime.collaboration_bridge.get_instance_info()
+    assert "trusted boot identity is unavailable" not in repr(info)
+    assert info["rpc_v2_setup_diagnostic"] in result
     assert rpc_server.rpc_session_manager is None
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX group permissions required")
+def test_group_readable_profile_secret_reports_safe_code(monkeypatch, tmp_path, caplog):
+    from addon.FreeCADMCP._shared.protocol.profile_secret import load_profile_secret
+
+    rpc_server = _prepare_authenticated_rpc_start(
+        monkeypatch, session_manager=lambda **_kwargs: pytest.fail("unexpected session")
+    )
+    secret_path = tmp_path / "private-profile.secret"
+    secret = "synthetic-secret-sentinel-1234567890"
+    secret_path.write_text(secret, encoding="utf-8")
+    secret_path.chmod(0o640)
+    previous_settings = rpc_server.load_settings
+    monkeypatch.setattr(rpc_server, "load_profile_secret", load_profile_secret)
+    monkeypatch.setattr(rpc_server, "load_settings", lambda: {
+        **previous_settings(), "auth_secret_file": str(secret_path),
+    })
+
+    result = rpc_server.start_rpc_server()
+    info = rpc_server._addon_runtime.collaboration_bridge.get_instance_info()
+    diagnostic = info["rpc_v2_setup_diagnostic"]
+    assert "INSECURE_PROFILE_SECRET" in result
+    assert "INSECURE_PROFILE_SECRET" in diagnostic
+    assert "owner" in result
+    assert "INSECURE_PROFILE_SECRET" in caplog.text
+    assert str(secret_path) not in result + repr(info) + caplog.text
+    assert secret not in result + repr(info) + caplog.text
+    assert rpc_server.rpc_session_manager is None
+
+
+def test_v2_public_diagnostic_never_exposes_arbitrary_exception(monkeypatch):
+    rpc_server = _prepare_authenticated_rpc_start(
+        monkeypatch, session_manager=lambda **_kwargs: pytest.fail("unexpected session")
+    )
+    sentinel = "synthetic-secret-sentinel"
+    monkeypatch.setattr(rpc_server, "_redact_rpc_diagnostic", lambda exc: str(exc).replace(sentinel, "<redacted>"))
+    monkeypatch.setattr(
+        rpc_server, "load_profile_secret",
+        lambda _path: (_ for _ in ()).throw(RuntimeError(f"failure {sentinel}")),
+    )
+    result = rpc_server.start_rpc_server()
+    info = rpc_server._addon_runtime.collaboration_bridge.get_instance_info()
+    assert "failure <redacted>" in result
+    assert sentinel not in result + repr(info)
+    assert "failure" not in info["rpc_v2_setup_diagnostic"].lower()
 
 
 def _install_test_addon_runtime(monkeypatch, rpc_server, server, dispatcher):
@@ -589,3 +637,80 @@ def test_remote_gui_toggle_preserves_legacy_observe_behavior(monkeypatch):
 
     assert saved[0]["remote_enabled"] is True
     assert saved[0]["rpc_bind_host"] == "0.0.0.0"
+
+
+def test_missing_v2_settings_use_fixed_public_diagnostics():
+    from addon.FreeCADMCP.rpc_server.server_lifecycle_ops.v2_session import (
+        initialize_rpc_v2_session,
+    )
+
+    for profile, secret_file, missing in (
+        ("", "", ("profile_instance_id", "auth_secret_file")),
+        ("", "synthetic-secret-path", ("profile_instance_id",)),
+        ("synthetic-profile", "", ("auth_secret_file",)),
+    ):
+        runtime = SimpleNamespace()
+        message = initialize_rpc_v2_session(
+            runtime, profile_id=profile, auth_secret_file=secret_file,
+            authentication_mode="observe", actual_host="127.0.0.1", actual_port=1,
+        )
+        assert all(name in message for name in missing)
+        assert "scripts/setup_isolated_profile.py" in message
+        assert "doc/isolated-instance.md" in message
+        assert "synthetic-secret-path" not in message
+        assert "synthetic-profile" not in message
+        assert runtime.rpc_session_manager is None
+
+
+@pytest.mark.parametrize("mode", ["observe", "enforce"])
+def test_v2_local_startup_reports_redacted_cause_but_public_code_is_allowlisted(
+    monkeypatch, caplog, mode
+):
+    from addon.FreeCADMCP._shared.protocol.protocol_error import ProtocolError
+    from addon.FreeCADMCP._shared.protocol.public_error import RPC_V2_UNAVAILABLE
+    from addon.FreeCADMCP.rpc_server.server_lifecycle_ops import v2_session
+
+    secret = "synthetic-secret-sentinel"
+    secret_path = "/private/profile-secret-path"
+    rpc = SimpleNamespace(
+        load_profile_secret=lambda _path: (_ for _ in ()).throw(
+            ProtocolError("UNTRUSTED_" + secret, f"setup failure {secret} at {secret_path}")
+        ),
+        _redact_rpc_diagnostic=lambda exc: str(exc).replace(secret, "<redacted>"),
+    )
+    stopped = []
+    monkeypatch.setattr(v2_session, "abort_rpc_start", lambda *_args, **_kwargs: stopped.append(True))
+    result = v2_session.initialize_rpc_v2_session(
+        rpc, profile_id="profile", auth_secret_file=secret_path,
+        authentication_mode=mode, actual_host="127.0.0.1", actual_port=1,
+    )
+    assert "setup failure <redacted>" in result
+    assert "setup failure <redacted>" in caplog.text
+    assert secret not in result + caplog.text + rpc.rpc_v2_setup_diagnostic
+    assert secret_path not in result + caplog.text + rpc.rpc_v2_setup_diagnostic
+    assert rpc.rpc_v2_setup_diagnostic == RPC_V2_UNAVAILABLE
+    assert bool(stopped) == (mode == "enforce")
+
+
+def test_v2_loaded_secret_is_redacted_from_local_and_public_failures(caplog):
+    from addon.FreeCADMCP.rpc_server.server_lifecycle_ops.v2_session import (
+        initialize_rpc_v2_session,
+    )
+
+    secret = b"synthetic-secret-sentinel" * 100
+    path = "/private/profile-secret-path"
+    rpc = SimpleNamespace(
+        load_profile_secret=lambda _path: secret,
+        _freecad_version_parts=lambda: (_ for _ in ()).throw(
+            RuntimeError(f"initialization failed for {secret.decode()} at {path}")
+        ),
+        _redact_rpc_diagnostic=lambda cause: str(cause)[:2048],
+    )
+    result = initialize_rpc_v2_session(
+        rpc, profile_id="profile", auth_secret_file=path,
+        authentication_mode="observe", actual_host="127.0.0.1", actual_port=1,
+    )
+    assert "initialization failed" in result and "<redacted>" in result
+    assert "synthetic-secret-sentinel" not in result + caplog.text + rpc.rpc_v2_setup_diagnostic
+    assert path not in result + caplog.text + rpc.rpc_v2_setup_diagnostic
+    assert "initialization failed" not in rpc.rpc_v2_setup_diagnostic

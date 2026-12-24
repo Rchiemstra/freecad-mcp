@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from freecad_mcp._shared.protocol.public_error import RPC_V2_PUBLIC_DIAGNOSTICS, RPC_V2_UNAVAILABLE
+
 import os
 from typing import TYPE_CHECKING, Any
 
@@ -204,7 +206,13 @@ def _rpc_identity(manifest: Any | None, info: dict[str, Any]) -> dict[str, Any]:
         if manifest is not None
         else bool(info.get("rpc_v2_session_ready"))
     )
+    diagnostic = info.get("rpc_v2_setup_diagnostic")
+    if manifest is not None or rpc_v2_session_ready:
+        diagnostic = ""
+    elif not isinstance(diagnostic, str) or diagnostic not in RPC_V2_PUBLIC_DIAGNOSTICS:
+        diagnostic = RPC_V2_UNAVAILABLE
     return {
+        "rpc_v2_setup_diagnostic": diagnostic,
         "protocol_version": addon_protocol,
         "protocol_versions": protocol_versions,
         "features": sorted(str(item) for item in features),

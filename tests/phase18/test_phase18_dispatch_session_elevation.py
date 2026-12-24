@@ -120,7 +120,9 @@ def test_plain_rpc_dispatch_without_token_fails_closed() -> None:
         "error_code": "LEASE_PROTOCOL_REQUIRED",
         "error": (
             "This operation requires a handshake_v2 session and an "
-            "immutable authenticated request envelope"
+            "immutable authenticated request envelope. Configure profile_instance_id and "
+            "auth_secret_file. See scripts/setup_isolated_profile.py and "
+            "doc/isolated-instance.md."
         ),
     }
 
