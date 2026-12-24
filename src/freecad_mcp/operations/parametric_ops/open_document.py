@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 
 from mcp.types import CallToolResult
 
+from ..._shared.protocol.json_rpc_client import JsonRpcRemoteError
 from ..._shared.protocol.open_document_contract import (
     PathName,
     _canonical_request_id,
@@ -34,13 +36,30 @@ def open_document_operation(
         )
         if isinstance(exc, RpcInvocationError):
             request_id = _canonical_request_id(exc.request_id)
+            cause = exc.cause
+            if (
+                request_id is not None
+                and isinstance(cause, JsonRpcRemoteError)
+                and cause.semantic_code in {"REQUEST_IN_PROGRESS", "REQUEST_ID_REUSE"}
+                and (
+                    not isinstance(cause.data, Mapping)
+                    or "request_id" not in cause.data
+                    or _canonical_request_id(cause.data["request_id"]) == request_id
+                )
+            ):
+                raw_result = make_open_document_uncertain(
+                    cause.semantic_code, cause.message, committed=None,
+                )
             if request_id is not None:
                 raw_result["request_id"] = request_id
     result = parse_open_document_response(raw_result)
     structured = dict(result)
     if result["success"] is False:
+        message = f"Failed to open document: {result['error']}"
+        if result["error_code"] == "REQUEST_IN_PROGRESS":
+            message += " Use get_request_status with this request ID."
         return tool_fail(
-            f"Failed to open document: {result['error']}",
+            message,
             structured=structured,
             error_code=result["error_code"],
         )

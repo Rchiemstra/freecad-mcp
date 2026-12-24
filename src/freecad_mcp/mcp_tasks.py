@@ -18,6 +18,7 @@ HEAVY_TASK_TOOLS = frozenset(
         "export_step",
         "export_stl",
         "finalize_document_edit",
+        "open_document",
         "run_fem_analysis",
         "save_document",
         "save_document_as",
