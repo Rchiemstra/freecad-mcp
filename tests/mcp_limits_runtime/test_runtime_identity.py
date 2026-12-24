@@ -556,8 +556,13 @@ def test_instance_info_does_not_expose_settings_load_failure():
 
     collaborators = MagicMock()
     collaborators.load_settings.side_effect = RuntimeError("synthetic-secret-sentinel")
+    collaborators.redact_rpc_diagnostic.return_value = "redacted settings cause"
     response = control_status.get_instance_info(
         SimpleNamespace(_execution_collaborators=collaborators)
     )
     assert response == {"ok": False, "error": "Unable to load RPC settings"}
     assert "synthetic-secret-sentinel" not in repr(response)
+    collaborators.redact_rpc_diagnostic.assert_called_once()
+    collaborators.logger.error.assert_called_once_with(
+        "Unable to load RPC settings: %s", "redacted settings cause"
+    )

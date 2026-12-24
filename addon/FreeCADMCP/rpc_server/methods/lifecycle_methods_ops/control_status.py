@@ -96,7 +96,10 @@ def get_instance_info(self):
     collaborators = self._execution_collaborators
     try:
         settings = collaborators.load_settings()
-    except Exception:
+    except Exception as exc:
+        collaborators.logger.error(
+            "Unable to load RPC settings: %s", collaborators.redact_rpc_diagnostic(exc)
+        )
         return {"ok": False, "error": "Unable to load RPC settings"}
     try:
         profile_path = collaborators.freecad.getUserAppDataDir()

@@ -521,7 +521,7 @@ def _compose_runtime(
             manifest=manifest,
             actual_endpoint=actual_endpoint,
             server_started_at=server_started_at,
-            rpc_v2_setup_diagnostic=warning,
+            rpc_v2_setup_diagnostic=staged_rpc.staged("rpc_v2_setup_diagnostic") or "",
         )
         authentication_state["apply_deferred"] = staged_rpc.apply_deferred
         return session_manager, warning

@@ -8,14 +8,19 @@ from typing import Any
 from .abort_start import abort_rpc_start
 
 try:
+    from ..._shared.protocol.protocol_error import ProtocolError
+except ImportError:
+    from _shared.protocol.protocol_error import ProtocolError
+
+try:
     from ..._shared.protocol.public_error import (
         RPC_V2_MISSING_BOTH, RPC_V2_MISSING_PROFILE, RPC_V2_MISSING_SECRET_FILE,
-        RPC_V2_UNAVAILABLE,
+        RPC_V2_SETUP_CODES, RPC_V2_UNAVAILABLE,
     )
 except ImportError:
     from _shared.protocol.public_error import (
         RPC_V2_MISSING_BOTH, RPC_V2_MISSING_PROFILE, RPC_V2_MISSING_SECRET_FILE,
-        RPC_V2_UNAVAILABLE,
+        RPC_V2_SETUP_CODES, RPC_V2_UNAVAILABLE,
     )
 
 logger = logging.getLogger("FreeCADMCP.rpc_server")
@@ -32,10 +37,16 @@ def initialize_rpc_v2_session(
 ) -> str:
     rpc_mod.rpc_session_manager = None
     rpc_mod.rpc_runtime_manifest = None
+    rpc_mod.rpc_v2_setup_diagnostic = ""
     if not profile_id or not auth_secret_file:
         if not profile_id and not auth_secret_file:
-            return RPC_V2_MISSING_BOTH
-        return RPC_V2_MISSING_PROFILE if not profile_id else RPC_V2_MISSING_SECRET_FILE
+            rpc_mod.rpc_v2_setup_diagnostic = RPC_V2_MISSING_BOTH
+        else:
+            rpc_mod.rpc_v2_setup_diagnostic = (
+                RPC_V2_MISSING_PROFILE if not profile_id else RPC_V2_MISSING_SECRET_FILE
+            )
+        return rpc_mod.rpc_v2_setup_diagnostic
+    secret = None
     try:
         secret = rpc_mod.load_profile_secret(auth_secret_file)
         version_parts = list(rpc_mod._freecad_version_parts())
@@ -71,7 +82,9 @@ def initialize_rpc_v2_session(
                 ttl_value = float(ttl_raw)
                 session_kwargs["session_ttl_seconds"] = ttl_value
             except ValueError:
-                logger.warning("Ignoring invalid FREECAD_MCP_SESSION_TTL_SECONDS")
+                logger.warning(
+                    "Ignoring invalid FREECAD_MCP_SESSION_TTL_SECONDS=%r", ttl_raw
+                )
         try:
             rpc_mod.rpc_session_manager = rpc_mod.SessionManager(**session_kwargs)
         except Exception as ttl_exc:
@@ -81,15 +94,35 @@ def initialize_rpc_v2_session(
             if "session_ttl_seconds" in session_kwargs and "INVALID_SESSION_TTL" in str(
                 ttl_exc
             ):
-                logger.warning("Ignoring out-of-range FREECAD_MCP_SESSION_TTL_SECONDS")
+                logger.warning(
+                    "Ignoring out-of-range FREECAD_MCP_SESSION_TTL_SECONDS=%r (%s)",
+                    ttl_raw,
+                    ttl_exc,
+                )
                 session_kwargs.pop("session_ttl_seconds", None)
                 rpc_mod.rpc_session_manager = rpc_mod.SessionManager(**session_kwargs)
             else:
                 raise
         return ""
-    except Exception:
-        logger.error("Could not initialize authenticated RPC v2. Check the setup settings")
+    except Exception as exc:
+        public = RPC_V2_UNAVAILABLE
+        if isinstance(exc, ProtocolError) and exc.code in RPC_V2_SETUP_CODES:
+            public = f"{public} ({exc.code})"
+        rpc_mod.rpc_v2_setup_diagnostic = public
+        cause = str(exc)
+        sensitive = [auth_secret_file]
+        if isinstance(secret, bytes):
+            sensitive.extend((str(secret), secret.hex()))
+            try:
+                sensitive.append(secret.decode("utf-8"))
+            except UnicodeDecodeError:
+                pass
+        for value in sensitive:
+            if value:
+                cause = cause.replace(value, "<redacted>")
+        cause = rpc_mod._redact_rpc_diagnostic(cause)
+        logger.error("Could not initialize authenticated RPC v2: %s", cause)
         if authentication_mode == "enforce":
             abort_rpc_start(rpc_mod, close_listener=True)
-            return "RPC Server could not initialize authenticated RPC protocol"
-        return RPC_V2_UNAVAILABLE
+            return f"RPC Server could not initialize authenticated RPC protocol: {cause}"
+        return f"{public} ({cause})"

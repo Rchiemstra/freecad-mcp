@@ -16,8 +16,15 @@ RPC_V2_MISSING_BOTH = "Both RPC v2 settings are missing. " + RPC_V2_SETUP_HINT
 RPC_V2_MISSING_PROFILE = "The profile_instance_id setting is missing. " + RPC_V2_SETUP_HINT
 RPC_V2_MISSING_SECRET_FILE = "The auth_secret_file setting is missing. " + RPC_V2_SETUP_HINT
 RPC_V2_UNAVAILABLE = "Authenticated RPC v2 could not initialize. " + RPC_V2_SETUP_HINT
+# Only protocol codes emitted while loading a profile secret or constructing
+# the runtime identity may be included in the otherwise fixed public text.
+RPC_V2_SETUP_CODES = frozenset({
+    "PROFILE_SECRET_UNAVAILABLE", "INSECURE_PROFILE_SECRET", "INVALID_PROFILE_SECRET",
+    "PROFILE_SECRET_CHANGED", "INVALID_IDENTITY", "INVALID_IDENTIFIER", "INVALID_SESSION_TTL",
+})
 RPC_V2_PUBLIC_DIAGNOSTICS = frozenset({
     RPC_V2_MISSING_BOTH, RPC_V2_MISSING_PROFILE, RPC_V2_MISSING_SECRET_FILE, RPC_V2_UNAVAILABLE,
+    *(f"{RPC_V2_UNAVAILABLE} ({code})" for code in RPC_V2_SETUP_CODES),
 })
 
 

@@ -128,6 +128,14 @@ def test_rpc_setup_diagnostic_is_allowlisted(runtime_module):
     for expected in ("profile_instance_id", "auth_secret_file",
                      "scripts/setup_isolated_profile.py", "doc/isolated-instance.md"):
         assert expected in rpc["rpc_v2_setup_diagnostic"]
+    from freecad_mcp._shared.protocol.public_error import RPC_V2_UNAVAILABLE
+    safe_code = f"{RPC_V2_UNAVAILABLE} (INSECURE_PROFILE_SECRET)"
+    coded = runtime_module._rpc_identity(None, {"rpc_v2_setup_diagnostic": safe_code})
+    assert coded["rpc_v2_setup_diagnostic"] == safe_code
+    hostile_code = runtime_module._rpc_identity(
+        None, {"rpc_v2_setup_diagnostic": safe_code + " synthetic-secret-sentinel"}
+    )
+    assert "synthetic-secret-sentinel" not in repr(hostile_code)
     hostile = runtime_module._rpc_identity(
         None, {"rpc_v2_setup_diagnostic": "synthetic-secret-sentinel"}
     )
