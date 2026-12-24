@@ -490,3 +490,128 @@ def test_process_journal_object_survives_listener_session_manager_replacement(
     assert addon_rpc.rpc_request_replay_cache is replay
     assert rpc.invoke_v2(restarted_payload)["ok"] is True
     assert rpc.dispatch_count == 1
+
+
+@pytest.mark.unit
+def test_open_document_caller_id_replays_and_rejects_changed_payload(_rpc_runtime):
+    runtime_id, _manager, _replay = _rpc_runtime
+    payload = _envelope(
+        runtime_id,
+        request_id=_uuid(),
+        session_token="A" * 43,
+        method="open_document",
+        params={"path": "/model.FCStd", "module": "Import"},
+    )
+    rpc = _CountingRPC()
+    first = rpc.invoke_v2(payload)
+    second = rpc.invoke_v2(copy.deepcopy(payload))
+    changed = copy.deepcopy(payload)
+    changed["params"]["path"] = "/different.FCStd"
+    rejected = rpc.invoke_v2(changed)
+    changed["params"] = {**payload["params"], "module": "Other"}
+    rejected_module = rpc.invoke_v2(changed)
+    assert first["ok"] is True
+    assert second == first
+    assert rejected["error"]["code"] == "REQUEST_ID_REUSE"
+    assert rejected_module["error"]["code"] == "REQUEST_ID_REUSE"
+    assert rpc.dispatch_count == 1
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("fails", [False, True])
+def test_open_document_status_tracks_late_gui_completion(_rpc_runtime, tmp_path, fails):
+    runtime_id, _manager, _replay = _rpc_runtime
+    path = tmp_path / "model.FCStd"
+    path.touch()
+    owner = [None]
+    wake, entered, release, allow_timeout = (threading.Event() for _ in range(4))
+    core = GuiDispatchCore(
+        is_gui_thread=lambda: threading.get_ident() == owner[0],
+        wake_gui=wake.set,
+        schedule_wake=lambda _delay, callback: callback(),
+        gui_busy=lambda: False,
+        emit_telemetry=lambda *_args, **_kwargs: None,
+    )
+    new_request = core._new_request
+
+    def gated_request(*args, **kwargs):
+        request = new_request(*args, **kwargs)
+        wait = request.completion.wait
+
+        def gated_wait(timeout=None):
+            completed = wait(timeout)
+            assert allow_timeout.wait(5), "test did not release dispatcher wait"
+            return completed
+
+        request.completion.wait = gated_wait
+        return request
+
+    core._new_request = gated_request
+    document = SimpleNamespace(Name="Model")
+    opened = []
+
+    def open_document(opened_path):
+        assert opened_path == str(path)
+        entered.set()
+        assert release.wait(5), "test did not release openDocument"
+        opened.append(opened_path)
+        if fails:
+            raise RuntimeError("open failed")
+        return document
+
+    app = SimpleNamespace(openDocument=open_document, getDocument=lambda name: document)
+    base = addon_rpc.FreeCADRPC()
+    rpc = addon_rpc.FreeCADRPC(
+        collaboration_collaborators=replace(base._collaboration_collaborators, freecad=app),
+        execution_collaborators=replace(base._execution_collaborators, gui_dispatcher=core, freecad=app),
+        cad_collaborators=replace(base._cad_collaborators, freecad=app),
+    )
+    rpc.TIMEOUT = 0.2
+    request_id = _uuid()
+    payload = _envelope(runtime_id, request_id=request_id, session_token="A" * 43,
+                        method="open_document", params={"path": str(path)})
+    results = []
+
+    def invoke():
+        request_identity.set_request_identity(instance_id=runtime_id)
+        try:
+            results.append(rpc.invoke_v2(payload))
+        finally:
+            request_identity.clear_request_identity()
+
+    def drain():
+        owner[0] = threading.get_ident()
+        core.drain_one()
+
+    def status():
+        query = _envelope(runtime_id, request_id=_uuid(), session_token="A" * 43,
+                          method="get_request_status", params={"request_id": request_id})
+        return rpc.invoke_v2_control(query)["result"]
+
+    caller = threading.Thread(target=invoke)
+    gui = threading.Thread(target=drain)
+    try:
+        caller.start()
+        assert wake.wait(2), results
+        gui.start()
+        assert entered.wait(2)
+        assert status()["state"] == "running"
+        allow_timeout.set()
+        caller.join(2)
+        assert not caller.is_alive()
+        assert results[0]["result"]["error_code"] == "GUI_TIMEOUT_DURING_EXECUTION"
+        assert status()["state"] == "running_after_timeout"
+        release.set()
+        gui.join(2)
+        assert not gui.is_alive()
+        final = status()
+        assert final["state"] == ("failed" if fails else "completed")
+        assert final["late_completion_available"] is True
+        assert opened == [str(path)]
+    finally:
+        allow_timeout.set()
+        release.set()
+        if caller.ident is not None:
+            caller.join(2)
+        if gui.ident is not None:
+            gui.join(2)

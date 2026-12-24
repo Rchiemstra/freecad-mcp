@@ -221,7 +221,10 @@ def test_open_document_invoke_v2_envelope_binds_runtime_id(monkeypatch) -> None:
     conn.disconnect()
 
 
-def test_open_document_without_session_does_not_call_plain_rpc(monkeypatch) -> None:
+@pytest.mark.parametrize(
+    "request_id", [None, "110e8400-e29b-41d4-a716-446655440000"], ids=["default", "supplied"]
+)
+def test_open_document_without_session_does_not_call_plain_rpc(monkeypatch, request_id) -> None:
     conn = FreeCADConnection()
     assert conn._rpc_session is None
 
@@ -230,7 +233,8 @@ def test_open_document_without_session_does_not_call_plain_rpc(monkeypatch) -> N
 
     monkeypatch.setattr(conn.server, "open_document", forbidden_open)
 
-    result = conn.open_document("/model.FCStd")
+    arguments = {"request_id": request_id} if request_id is not None else {}
+    result = conn.open_document("/model.FCStd", **arguments)
 
     assert result.get("success") is False
     assert result["error_code"] == "LEASE_PROTOCOL_REQUIRED"

@@ -332,7 +332,10 @@ class FreeCADConnection:
             self, doc_name: InsertPartDocumentName, relative_path: str
         ) -> object: ...
 
-        def open_document(self, path: OpenDocumentPath, module: str | None = None) -> object: ...
+        def open_document(
+            self, path: OpenDocumentPath, module: str | None = None,
+            *, request_id: str | None = None,
+        ) -> object: ...
 
         def recompute_and_wait(
             self, doc_name: RecomputeAndWaitDocumentName
@@ -1762,7 +1765,10 @@ class FreeCADConnection:
 
         def move_object(self, doc_name: str, obj_name: str, target_container: str, remove_from_old_parent: bool = True) -> object: ...
 
-        def open_document(self, path: OpenDocumentPath, module: str | None = None) -> object: ...
+        def open_document(
+            self, path: OpenDocumentPath, module: str | None = None,
+            *, request_id: str | None = None,
+        ) -> object: ...
 
         def pad_feature(
             self,

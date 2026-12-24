@@ -203,15 +203,22 @@ def _register_open_document(
     exports: dict[str, object],
 ) -> None:
     @mcp.tool()
-    def open_document(ctx: Context, path: str, module: str | None = None) -> CallToolResult:
+    def open_document(
+        ctx: Context, path: str, module: str | None = None,
+        request_id: str | None = None,
+    ) -> CallToolResult:
         """
         Open a ``.FCStd`` project or a file handled by a registered FreeCAD import module.
 
         Import modules run on the Qt main thread, as in File > Open. If several modules
         handle the extension, pass ``module`` to choose one from the listed candidates.
         Use this to load V7 and V8 into the same FreeCAD session for comparison.
+        An optional UUID request_id enables replay within the current authenticated
+        runtime while its entry is retained, for the same parameters and task context.
+        Entries can expire or be evicted; a restart or different runtime does not
+        retain this guarantee.
         """
-        return open_document_operation(server_connection(), path, module)
+        return open_document_operation(server_connection(), path, module, request_id=request_id)
 
     exports['open_document'] = open_document
 

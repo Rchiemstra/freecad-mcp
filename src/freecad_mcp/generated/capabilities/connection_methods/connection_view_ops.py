@@ -292,17 +292,27 @@ def list_documents(conn) -> list[str]:
     return conn.server.list_documents()
 
 
-def open_document(conn, path: str, module: str | None = None) -> dict[str, Any]:
+def open_document(
+    conn, path: str, module: str | None = None, *, request_id: str | None = None,
+) -> dict[str, Any]:
+    from freecad_mcp._shared.protocol.open_document_contract import (
+        _canonical_request_id,
+        make_open_document_failure,
+    )
+
+    if request_id is not None:
+        canonical_id = _canonical_request_id(request_id)
+        if canonical_id is None:
+            return make_open_document_failure("INVALID_ARGUMENT", "request_id must be a nonzero UUID.")
+        request_id = canonical_id
     routed = conn._invoke_mutation_v2(
         "open_document",
         {"path": path, **({"module": module} if module is not None else {})},
         operation_name="Open document",
+        request_id=request_id,
     )
     if routed is not None:
         return routed
-    from freecad_mcp._shared.protocol.open_document_contract import (
-        make_open_document_failure,
-    )
 
     return make_open_document_failure(
         "LEASE_PROTOCOL_REQUIRED",

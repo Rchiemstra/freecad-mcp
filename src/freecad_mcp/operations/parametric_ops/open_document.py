@@ -19,9 +19,13 @@ from ...responses.tool_results import tool_fail, tool_ok
 
 def open_document_operation(
     freecad: FreeCADConnection, path: str, module: str | None = None,
+    *, request_id: str | None = None,
 ) -> CallToolResult:
     try:
-        raw_result: object = freecad.open_document(PathName(path), **({"module": module} if module is not None else {}))
+        kwargs = {"module": module} if module is not None else {}
+        if request_id is not None:
+            kwargs["request_id"] = request_id
+        raw_result: object = freecad.open_document(PathName(path), **kwargs)
     except Exception as exc:
         raw_result = make_open_document_uncertain(
             "OPEN_DOCUMENT_TRANSPORT_UNCERTAIN",
