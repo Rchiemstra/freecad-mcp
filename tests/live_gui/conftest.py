@@ -18,6 +18,7 @@ import socket
 import subprocess
 import sys
 import time
+import xml.etree.ElementTree as ET
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
@@ -105,12 +106,30 @@ def _launch_live_gui(tmp_path_factory) -> Iterator[LiveGui]:
          "--port", str(port)],
         cwd=MCP_ROOT, env=env, check=True, capture_output=True, timeout=120,
     )
+    # Set this before FreeCAD creates its first viewport, including when a
+    # failed session is replaced with a fresh profile.
+    user_cfg = profile / "user.cfg"
+    profile.mkdir(parents=True, exist_ok=True)
+    tree = ET.parse(user_cfg) if user_cfg.exists() else ET.ElementTree(ET.Element("FCParameters"))
+    group = tree.getroot()
+    if group.tag != "FCParameters":
+        raise ValueError(f"Invalid FreeCAD user config root in {user_cfg}")
+    for name in ("Root", "BaseApp", "Preferences", "View"):
+        child = group.find(f"FCParamGroup[@Name='{name}']")
+        if child is None:
+            child = ET.SubElement(group, "FCParamGroup", Name=name)
+        group = child
+    setting = group.find("FCBool[@Name='WarnOnSoftwareRenderer']")
+    if setting is None:
+        setting = ET.SubElement(group, "FCBool", Name="WarnOnSoftwareRenderer")
+    setting.set("Value", "0")
+    tree.write(user_cfg, encoding="UTF-8", xml_declaration=True)
     launcher_log = workdir / "freecad_output.log"
     freecad_log = workdir / "freecad.log"
     exit_status = workdir / "freecad_exit.json"
     launcher = [sys.executable, "-u", str(MCP_ROOT / "scripts" / "start_freecad_isolated.py"),
                 "--exit-status-file", str(exit_status),
-                "--log-file", str(freecad_log)]
+                "--log-file", str(freecad_log), "--user-cfg", str(user_cfg)]
     if sys.platform.startswith("linux"):
         # FreeCAD's C stdout can retain messages across several tests, even
         # with PYTHONUNBUFFERED. Apply line buffering to the launcher and its
