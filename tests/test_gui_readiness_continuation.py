@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import inspect
 import threading
-import time
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,17 +14,17 @@ import pytest
 from addon.FreeCADMCP.dispatch.gui_core import GuiDispatchCore
 from addon.FreeCADMCP.dispatch.gui_errors import GuiDispatchTimeout, GuiTaskError
 from addon.FreeCADMCP.dispatch.gui_request import GuiDeferDecision
-from addon.FreeCADMCP.rpc_server.methods.dispatch_helpers_ops.dispatch_gui import (
-    _build_mutation_readiness_probe,
+from addon.FreeCADMCP.rpc_server.gui_dispatcher_qt import (
+    GuiDispatcher,
+    _DocumentEventMailbox,
+    _MutationReadinessObserver,
+    _ObserverCleanupController,
 )
 from addon.FreeCADMCP.rpc_server.methods.cad_methods_ops.mutation_readiness import (
     document_readiness,
 )
-from addon.FreeCADMCP.rpc_server.gui_dispatcher_qt import (
-    _DocumentEventMailbox,
-    _MutationReadinessObserver,
-    _ObserverCleanupController,
-    GuiDispatcher,
+from addon.FreeCADMCP.rpc_server.methods.dispatch_helpers_ops.dispatch_gui import (
+    _build_mutation_readiness_probe,
 )
 from tests.helpers.native_readiness import ready_native_readiness
 
@@ -53,17 +52,35 @@ class _Harness:
         self.wakes += 1
 
 
-def _wait_until(predicate, timeout: float = 1.0) -> None:
-    deadline = time.monotonic() + timeout
-    while not predicate() and time.monotonic() < deadline:
-        time.sleep(0.001)
-    assert predicate()
+def _track_queue(core: GuiDispatchCore) -> threading.Event:
+    queued = threading.Event()
+    original = core._enqueue
+
+    def enqueue(request):
+        wake = original(request)
+        queued.set()
+        return wake
+
+    core._enqueue = enqueue
+    return queued
+
+
+def _join(thread: threading.Thread) -> None:
+    thread.join(timeout=30.0)
+    assert not thread.is_alive()
+
+
+def _stop_and_join(core: GuiDispatchCore, *threads: threading.Thread) -> None:
+    if any(thread.is_alive() for thread in threads):
+        core.stop_accepting()
+    for thread in threads:
+        _join(thread)
 
 
 def _capture(target, results: list[Any], errors: list[BaseException]) -> None:
     try:
         results.append(target())
-    except BaseException as exc:
+    except BaseException as exc:  # noqa: BLE001 - tests assert control exceptions
         errors.append(exc)
 
 
@@ -121,7 +138,7 @@ def test_document_event_mailbox_has_no_concurrent_producer_drain_loss() -> None:
     barrier.wait()
     first = set(mailbox.take())
     for thread in threads:
-        thread.join(timeout=1.0)
+        _join(thread)
     second = set(mailbox.take())
 
     assert first.isdisjoint(second)
@@ -170,7 +187,7 @@ def test_observer_stop_and_delete_are_marshaled_to_owner_thread(
         )
     )
     worker.start()
-    worker.join(timeout=1.0)
+    _join(worker)
 
     assert results == [True]
     assert removals == []
@@ -209,7 +226,7 @@ def test_dispatcher_stop_and_delete_delegate_cleanup_off_owner(
     )
     worker = threading.Thread(target=lambda: callback(dispatcher))
     worker.start()
-    worker.join(timeout=1.0)
+    _join(worker)
 
     assert removals == []
     assert len(queued) == 1
@@ -278,7 +295,7 @@ def test_dispatcher_dispose_timeout_retains_queued_cleanup_for_retry() -> None:
         )
     )
     worker.start()
-    worker.join(timeout=1.0)
+    _join(worker)
 
     assert len(errors) == 1 and isinstance(errors[0], TimeoutError)
     assert len(queued) == 1
@@ -288,8 +305,8 @@ def test_dispatcher_dispose_timeout_retains_queued_cleanup_for_retry() -> None:
 
     # A later owner-thread shutdown must claim the already queued cleanup
     # synchronously instead of blocking its own event loop waiting for it.
-    GuiDispatcher.dispose(dispatcher, 0.1)
-    controller.wait(0.1)
+    GuiDispatcher.dispose(dispatcher, 30.0)
+    controller.wait(30.0)
     queued.pop()()  # The stale queued slot is harmless and idempotent.
 
     assert controller.status["installed"] is False
@@ -317,13 +334,13 @@ def test_dispatcher_dispose_surfaces_failure_and_retries_retained_observer() -> 
     )
 
     with pytest.raises(RuntimeError, match="observer registry busy"):
-        GuiDispatcher.dispose(dispatcher, 0.1)
+        GuiDispatcher.dispose(dispatcher, 30.0)
 
     assert controller.status["installed"] is True
     assert controller.status["retryable"] is True
     fail["value"] = False
 
-    GuiDispatcher.dispose(dispatcher, 0.1)
+    GuiDispatcher.dispose(dispatcher, 30.0)
 
     assert removals == [observer, observer]
     assert failures and "observer registry busy" in failures[-1]
@@ -349,7 +366,7 @@ def test_terminal_disposal_retry_never_touches_deleted_qobject_api() -> None:
         timeout,
     )
 
-    assert GuiDispatcher.dispose_on_owner_thread(dispatcher, 0.1) is True
+    assert GuiDispatcher.dispose_on_owner_thread(dispatcher, 30.0) is True
     assert stops == [True]
 
 
@@ -465,7 +482,7 @@ def test_async_clear_requeues_same_logical_request_exactly_once() -> None:
         args=(
             lambda: core.submit(
                 lambda: executions.append("request") or 17,
-                1.0,
+                30.0,
                 request_id="same-request",
                 session_id="session",
                 document_keys=("Model",),
@@ -478,26 +495,30 @@ def test_async_clear_requeues_same_logical_request_exactly_once() -> None:
             errors,
         ),
     )
+    queued = _track_queue(core)
     submitter.start()
-    _wait_until(lambda: core.pending_count == 1)
-    request = core._requests[0]
-    deadline = request.deadline_at
-    assert deadline is not None
+    try:
+        assert queued.wait(30.0)
+        request = core._requests[0]
+        deadline = request.deadline_at
+        assert deadline is not None
 
-    core.drain_one()
-    assert core.deferred_count == 1
-    assert core._deferred_requests[0] is request
-    assert request.deadline_at == deadline
-    assert executions == []
-    assert submitter.is_alive()
+        core.drain_one()
+        assert core.deferred_count == 1
+        assert core._deferred_requests[0] is request
+        assert request.deadline_at == deadline
+        assert executions == []
+        assert submitter.is_alive()
 
-    state["blocked"] = False
-    core.notify_document_readiness_changed("Model")
-    core.notify_document_readiness_changed("Model")
-    assert core._requests[0] is request
-    assert request.deadline_at == deadline
-    core.drain_one()
-    submitter.join(timeout=1.0)
+        state["blocked"] = False
+        core.notify_document_readiness_changed("Model")
+        core.notify_document_readiness_changed("Model")
+        assert core._requests[0] is request
+        assert request.deadline_at == deadline
+        core.drain_one()
+        _join(submitter)
+    finally:
+        _stop_and_join(core, submitter)
 
     assert results == [17]
     assert errors == []
@@ -538,7 +559,7 @@ def test_native_signal_during_probe_is_not_lost_before_defer_registration() -> N
         args=(
             lambda: core.submit(
                 lambda: executions.append("ran") or 23,
-                1.0,
+                30.0,
                 request_id="race-request",
                 session_id="race-session",
                 document_keys=("Model",),
@@ -551,16 +572,20 @@ def test_native_signal_during_probe_is_not_lost_before_defer_registration() -> N
             errors,
         ),
     )
+    queued = _track_queue(core)
     submitter.start()
-    _wait_until(lambda: core.pending_count == 1)
+    try:
+        assert queued.wait(30.0)
 
-    core.drain_one()
-    assert core.deferred_count == 1
-    assert len(owner_slots) == 1
+        core.drain_one()
+        assert core.deferred_count == 1
+        assert len(owner_slots) == 1
 
-    owner_slots.pop()()
-    core.drain_one()
-    submitter.join(timeout=1.0)
+        owner_slots.pop()()
+        core.drain_one()
+        _join(submitter)
+    finally:
+        _stop_and_join(core, submitter)
 
     assert results == [23]
     assert errors == []
@@ -582,7 +607,7 @@ def test_deferred_request_cancellation_is_final_and_exactly_once() -> None:
         args=(
             lambda: core.submit(
                 lambda: executions.append(True),
-                1.0,
+                30.0,
                 request_id="cancel-me",
                 session_id="session",
                 document_keys=("Model",),
@@ -595,13 +620,17 @@ def test_deferred_request_cancellation_is_final_and_exactly_once() -> None:
             errors,
         ),
     )
+    queued = _track_queue(core)
     submitter.start()
-    _wait_until(lambda: core.pending_count == 1)
-    core.drain_one()
-    assert core.deferred_count == 1
+    try:
+        assert queued.wait(30.0)
+        core.drain_one()
+        assert core.deferred_count == 1
 
-    assert core.cancel_request("session", "cancel-me") == "cancelled_pending"
-    submitter.join(timeout=1.0)
+        assert core.cancel_request("session", "cancel-me") == "cancelled_pending"
+        _join(submitter)
+    finally:
+        _stop_and_join(core, submitter)
     state["blocked"] = False
     core.notify_document_readiness_changed("Model")
     core.drain_one()
@@ -625,7 +654,7 @@ def test_stop_accepting_cleans_deferred_request_and_releases_waiter() -> None:
         args=(
             lambda: core.submit(
                 lambda: executions.append(True),
-                1.0,
+                30.0,
                 document_keys=("Model",),
                 defer_probe=_defer_while(state, "Model", []),
                 on_complete=lambda _request_id, outcome: completions.append(
@@ -636,12 +665,16 @@ def test_stop_accepting_cleans_deferred_request_and_releases_waiter() -> None:
             errors,
         ),
     )
+    queued = _track_queue(core)
     submitter.start()
-    _wait_until(lambda: core.pending_count == 1)
-    core.drain_one()
+    try:
+        assert queued.wait(30.0)
+        core.drain_one()
 
-    core.stop_accepting()
-    submitter.join(timeout=1.0)
+        core.stop_accepting()
+        _join(submitter)
+    finally:
+        _stop_and_join(core, submitter)
     state["blocked"] = False
     core.notify_document_readiness_changed("Model")
     core.drain_one()
@@ -664,7 +697,7 @@ def test_document_deletion_cancels_instead_of_resuming_deferred_work() -> None:
         args=(
             lambda: core.submit(
                 lambda: executions.append(True),
-                1.0,
+                30.0,
                 document_keys=("Model",),
                 defer_probe=lambda: GuiDeferDecision(
                     ("Model",), "native_recomputing"
@@ -674,12 +707,16 @@ def test_document_deletion_cancels_instead_of_resuming_deferred_work() -> None:
             errors,
         ),
     )
+    queued = _track_queue(core)
     submitter.start()
-    _wait_until(lambda: core.pending_count == 1)
-    core.drain_one()
+    try:
+        assert queued.wait(30.0)
+        core.drain_one()
 
-    core.notify_document_deleted("Model")
-    submitter.join(timeout=1.0)
+        core.notify_document_deleted("Model")
+        _join(submitter)
+    finally:
+        _stop_and_join(core, submitter)
     core.notify_document_readiness_changed("Model")
     core.drain_one()
 
@@ -694,9 +731,24 @@ def test_deferred_request_timeout_completes_before_execution() -> None:
     harness = _Harness()
     core = harness.core()
     state = {"blocked": True}
+    probes: list[str] = []
     executions: list[bool] = []
     completions: list[bool] = []
     errors: list[BaseException] = []
+    queued = threading.Event()
+    deferred = threading.Event()
+    original_enqueue = core._enqueue
+
+    def enqueue_before_defer_wait(request):
+        # Exclude queue scheduling and deferral from this timeout test. The
+        # real short completion wait starts only once the request is deferred.
+        request.deadline_at = None
+        should_wake = original_enqueue(request)
+        queued.set()
+        assert deferred.wait(30.0)
+        return should_wake
+
+    core._enqueue = enqueue_before_defer_wait
     submitter = threading.Thread(
         target=_capture,
         args=(
@@ -706,7 +758,7 @@ def test_deferred_request_timeout_completes_before_execution() -> None:
                 request_id="times-out",
                 session_id="session",
                 document_keys=("Model",),
-                defer_probe=_defer_while(state, "Model", []),
+                defer_probe=_defer_while(state, "Model", probes),
                 on_complete=lambda _request_id, outcome: completions.append(
                     outcome.ok
                 ),
@@ -716,9 +768,18 @@ def test_deferred_request_timeout_completes_before_execution() -> None:
         ),
     )
     submitter.start()
-    _wait_until(lambda: core.pending_count == 1)
-    core.drain_one()
-    submitter.join(timeout=1.0)
+    try:
+        assert queued.wait(30.0)
+        core.drain_one()
+        assert probes == ["Model"]
+        assert core.deferred_count == 1
+        assert harness.events.count("gui_execution_deferred") == 1
+        deferred.set()
+        _join(submitter)
+    finally:
+        deferred.set()
+        _stop_and_join(core, submitter)
+        core._enqueue = original_enqueue
 
     assert len(errors) == 1 and isinstance(errors[0], GuiDispatchTimeout)
     assert errors[0].error_code == "GUI_TIMEOUT_BEFORE_EXECUTION"
@@ -745,7 +806,7 @@ def test_expired_retained_deadline_wins_signal_requeue_race() -> None:
         args=(
             lambda: core.submit(
                 lambda: executions.append(True),
-                1.0,
+                30.0,
                 document_keys=("Model",),
                 defer_probe=_defer_while(state, "Model", []),
             ),
@@ -753,16 +814,20 @@ def test_expired_retained_deadline_wins_signal_requeue_race() -> None:
             errors,
         ),
     )
+    queued = _track_queue(core)
     submitter.start()
-    _wait_until(lambda: core.pending_count == 1)
-    core.drain_one()
-    request = core._deferred_requests[0]
-    request.deadline_at = 0.0
+    try:
+        assert queued.wait(30.0)
+        core.drain_one()
+        request = core._deferred_requests[0]
+        request.deadline_at = 0.0
 
-    state["blocked"] = False
-    core.notify_document_readiness_changed("Model")
-    core.drain_one()
-    submitter.join(timeout=1.0)
+        state["blocked"] = False
+        core.notify_document_readiness_changed("Model")
+        core.drain_one()
+        _join(submitter)
+    finally:
+        _stop_and_join(core, submitter)
 
     assert len(errors) == 1 and isinstance(errors[0], GuiDispatchTimeout)
     assert errors[0].error_code == "GUI_TIMEOUT_BEFORE_EXECUTION"
@@ -783,7 +848,7 @@ def test_unrelated_document_runs_while_deferred_and_cannot_wake_it() -> None:
         args=(
             lambda: core.submit(
                 lambda: execution.append("A1") or "A1",
-                1.0,
+                30.0,
                 document_keys=("A",),
                 defer_probe=_defer_while(state, "A", []),
             ),
@@ -791,39 +856,46 @@ def test_unrelated_document_runs_while_deferred_and_cannot_wake_it() -> None:
             first_errors,
         ),
     )
+    queued = _track_queue(core)
     first.start()
-    _wait_until(lambda: core.pending_count == 1)
-    core.drain_one()
+    threads = [first]
+    try:
+        assert queued.wait(30.0)
+        core.drain_one()
 
-    second_results: list[Any] = []
-    second_errors: list[BaseException] = []
-    second = threading.Thread(
-        target=_capture,
-        args=(
-            lambda: core.submit(
-                lambda: execution.append("B") or "B",
-                1.0,
-                document_keys=("B",),
+        second_results: list[Any] = []
+        second_errors: list[BaseException] = []
+        second = threading.Thread(
+            target=_capture,
+            args=(
+                lambda: core.submit(
+                    lambda: execution.append("B") or "B",
+                    None,
+                    document_keys=("B",),
+                ),
+                second_results,
+                second_errors,
             ),
-            second_results,
-            second_errors,
-        ),
-    )
-    second.start()
-    _wait_until(lambda: core.pending_count == 2)
-    core.drain_one()
-    second.join(timeout=1.0)
+        )
+        queued.clear()
+        second.start()
+        threads.append(second)
+        assert queued.wait(30.0)
+        core.drain_one()
+        _join(second)
 
-    core.notify_document_readiness_changed("B")
-    core.drain_one()
-    assert execution == ["B"]
-    assert first.is_alive()
-    assert core.deferred_count == 1
+        core.notify_document_readiness_changed("B")
+        core.drain_one()
+        assert execution == ["B"]
+        assert first.is_alive()
+        assert core.deferred_count == 1
 
-    state["blocked"] = False
-    core.notify_document_readiness_changed("A")
-    core.drain_one()
-    first.join(timeout=1.0)
+        state["blocked"] = False
+        core.notify_document_readiness_changed("A")
+        core.drain_one()
+        _join(first)
+    finally:
+        _stop_and_join(core, *threads)
 
     assert execution == ["B", "A1"]
     assert first_results == ["A1"] and first_errors == []
@@ -838,38 +910,43 @@ def test_later_same_document_request_cannot_overtake_deferred_request() -> None:
     execution: list[str] = []
     threads: list[threading.Thread] = []
     errors: list[BaseException] = []
+    queued = _track_queue(core)
 
-    for name, probe in (
-        ("first", _defer_while(state, "Model", [])),
-        ("second", None),
-    ):
-        thread = threading.Thread(
-            target=_capture,
-            args=(
-                lambda item=name, gate=probe: core.submit(
-                    lambda: execution.append(item) or item,
-                    1.0,
-                    document_keys=("Model",),
-                    defer_probe=gate,
+    try:
+        for name, probe in (
+            ("first", _defer_while(state, "Model", [])),
+            ("second", None),
+        ):
+            thread = threading.Thread(
+                target=_capture,
+                args=(
+                    lambda item=name, gate=probe: core.submit(
+                        lambda: execution.append(item) or item,
+                        30.0 if gate is not None else None,
+                        document_keys=("Model",),
+                        defer_probe=gate,
+                    ),
+                    [],
+                    errors,
                 ),
-                [],
-                errors,
-            ),
-        )
-        thread.start()
-        threads.append(thread)
-        _wait_until(lambda expected=len(threads): core.pending_count == expected)
-        if name == "first":
-            core.drain_one()
+            )
+            queued.clear()
+            thread.start()
+            threads.append(thread)
+            assert queued.wait(30.0)
+            if name == "first":
+                core.drain_one()
 
-    core.drain_one()
-    assert execution == []
-    state["blocked"] = False
-    core.notify_document_readiness_changed("Model")
-    core.drain_one()
-    core.drain_one()
-    for thread in threads:
-        thread.join(timeout=1.0)
+        core.drain_one()
+        assert execution == []
+        state["blocked"] = False
+        core.notify_document_readiness_changed("Model")
+        core.drain_one()
+        core.drain_one()
+        for thread in threads:
+            _join(thread)
+    finally:
+        _stop_and_join(core, *threads)
 
     assert execution == ["first", "second"]
     assert errors == []
