@@ -7,6 +7,17 @@ from typing import Any
 
 from .abort_start import abort_rpc_start
 
+try:
+    from ..._shared.protocol.public_error import (
+        RPC_V2_MISSING_BOTH, RPC_V2_MISSING_PROFILE, RPC_V2_MISSING_SECRET_FILE,
+        RPC_V2_UNAVAILABLE,
+    )
+except ImportError:
+    from _shared.protocol.public_error import (
+        RPC_V2_MISSING_BOTH, RPC_V2_MISSING_PROFILE, RPC_V2_MISSING_SECRET_FILE,
+        RPC_V2_UNAVAILABLE,
+    )
+
 logger = logging.getLogger("FreeCADMCP.rpc_server")
 
 
@@ -22,7 +33,9 @@ def initialize_rpc_v2_session(
     rpc_mod.rpc_session_manager = None
     rpc_mod.rpc_runtime_manifest = None
     if not profile_id or not auth_secret_file:
-        return ""
+        if not profile_id and not auth_secret_file:
+            return RPC_V2_MISSING_BOTH
+        return RPC_V2_MISSING_PROFILE if not profile_id else RPC_V2_MISSING_SECRET_FILE
     try:
         secret = rpc_mod.load_profile_secret(auth_secret_file)
         version_parts = list(rpc_mod._freecad_version_parts())
@@ -58,9 +71,7 @@ def initialize_rpc_v2_session(
                 ttl_value = float(ttl_raw)
                 session_kwargs["session_ttl_seconds"] = ttl_value
             except ValueError:
-                logger.warning(
-                    "Ignoring invalid FREECAD_MCP_SESSION_TTL_SECONDS=%r", ttl_raw
-                )
+                logger.warning("Ignoring invalid FREECAD_MCP_SESSION_TTL_SECONDS")
         try:
             rpc_mod.rpc_session_manager = rpc_mod.SessionManager(**session_kwargs)
         except Exception as ttl_exc:
@@ -70,23 +81,15 @@ def initialize_rpc_v2_session(
             if "session_ttl_seconds" in session_kwargs and "INVALID_SESSION_TTL" in str(
                 ttl_exc
             ):
-                logger.warning(
-                    "Ignoring out-of-range FREECAD_MCP_SESSION_TTL_SECONDS=%r (%s)",
-                    ttl_raw,
-                    ttl_exc,
-                )
+                logger.warning("Ignoring out-of-range FREECAD_MCP_SESSION_TTL_SECONDS")
                 session_kwargs.pop("session_ttl_seconds", None)
                 rpc_mod.rpc_session_manager = rpc_mod.SessionManager(**session_kwargs)
             else:
                 raise
         return ""
-    except Exception as exc:
-        logger.error("Could not initialize authenticated RPC v2: %s", exc)
+    except Exception:
+        logger.error("Could not initialize authenticated RPC v2. Check the setup settings")
         if authentication_mode == "enforce":
             abort_rpc_start(rpc_mod, close_listener=True)
             return "RPC Server could not initialize authenticated RPC protocol"
-        return (
-            " WARNING: authenticated RPC protocol v2 is unavailable; "
-            "check profile_instance_id and auth_secret_file "
-            f"({rpc_mod._redact_rpc_diagnostic(exc)})."
-        )
+        return RPC_V2_UNAVAILABLE

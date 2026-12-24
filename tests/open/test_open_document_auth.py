@@ -145,7 +145,9 @@ def test_dispatch_core_open_document_without_token_does_not_call_handler() -> No
         "error_code": "LEASE_PROTOCOL_REQUIRED",
         "error": (
             "This operation requires a handshake_v2 session and an "
-            "immutable authenticated request envelope"
+            "immutable authenticated request envelope. Configure profile_instance_id and "
+            "auth_secret_file. See scripts/setup_isolated_profile.py and "
+            "doc/isolated-instance.md."
         ),
     }
 
@@ -230,6 +232,10 @@ def test_open_document_without_session_does_not_call_plain_rpc(monkeypatch) -> N
 
     assert result.get("success") is False
     assert result["error_code"] == "LEASE_PROTOCOL_REQUIRED"
+    assert "profile_instance_id" in result["error"]
+    assert "auth_secret_file" in result["error"]
+    assert "scripts/setup_isolated_profile.py" in result["error"]
+    assert "doc/isolated-instance.md" in result["error"]
     parsed = parse_open_document_response(result)
     assert parsed["error_code"] == "LEASE_PROTOCOL_REQUIRED"
     assert parsed["outcome"] == "rejected"
@@ -255,4 +261,28 @@ def test_live_dispatch_requires_session_before_invoking_handler(monkeypatch) -> 
 
     assert result["success"] is False
     assert result["error_code"] == "LEASE_PROTOCOL_REQUIRED"
+    assert "profile_instance_id" in result["error"]
+    assert "auth_secret_file" in result["error"]
+    assert "scripts/setup_isolated_profile.py" in result["error"]
+    assert "doc/isolated-instance.md" in result["error"]
     handler.assert_not_called()
+
+
+def test_public_auth_refusals_do_not_echo_secret_values():
+    from addon.FreeCADMCP.rpc_server.methods.dispatch_helpers_ops.dispatch_core_enforcement_auth import (
+        authenticate_session_or_error,
+    )
+    from freecad_mcp.generated.capabilities.connection_methods.connection_control_ops import (
+        _authentication_required,
+    )
+
+    sentinel = "synthetic-secret-sentinel"
+    identity = {"rpc_session_token": sentinel, "instance_id": sentinel}
+    result = authenticate_session_or_error(SimpleNamespace(session_manager=None), None, identity)
+    control = _authentication_required("Request status")
+    for response in (result, control):
+        assert sentinel not in repr(response)
+        assert "profile_instance_id" in response["error"]
+        assert "auth_secret_file" in response["error"]
+        assert "scripts/setup_isolated_profile.py" in response["error"]
+        assert "doc/isolated-instance.md" in response["error"]

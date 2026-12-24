@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -548,3 +549,15 @@ def test_addon_get_instance_info_exposes_build_metadata(monkeypatch) -> None:
     assert info["addon_metadata_source"] == "generated_metadata"
     assert info["freecad_git_commit"] == "0123456789abcdef0123456789abcdef01234567"
     collaborators.freecad.ConfigGet.assert_called_with("BuildRevisionHash")
+
+
+def test_instance_info_does_not_expose_settings_load_failure():
+    from addon.FreeCADMCP.rpc_server.methods.lifecycle_methods_ops import control_status
+
+    collaborators = MagicMock()
+    collaborators.load_settings.side_effect = RuntimeError("synthetic-secret-sentinel")
+    response = control_status.get_instance_info(
+        SimpleNamespace(_execution_collaborators=collaborators)
+    )
+    assert response == {"ok": False, "error": "Unable to load RPC settings"}
+    assert "synthetic-secret-sentinel" not in repr(response)

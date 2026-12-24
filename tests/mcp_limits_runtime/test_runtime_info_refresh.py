@@ -18,6 +18,12 @@ from tests.mcp_limits_runtime.test_authenticated_rpc_handshake import _authentic
 
 pytestmark = pytest.mark.unit
 
+MISSING_BOTH_DIAGNOSTIC = (
+    "Both RPC v2 settings are missing. "
+    "Configure profile_instance_id and auth_secret_file. See "
+    "scripts/setup_isolated_profile.py and doc/isolated-instance.md."
+)
+
 
 @pytest.fixture(params=[registered, inline], ids=["registered", "inline"])
 def runtime_module(request):
@@ -111,3 +117,36 @@ def test_get_view_requires_authenticated_rpc_v2(runtime_module):
     assert {"tool": "get_view", "reason": "requires_authenticated_rpc_v2"} in unavailable
     available = runtime_module._tool_availability(authenticated_rpc_v2=True)["unavailable_tools"]
     assert not any(item["tool"] == "get_view" for item in available)
+
+
+def test_rpc_setup_diagnostic_is_allowlisted(runtime_module):
+    rpc = runtime_module._rpc_identity(
+        None, {"rpc_v2_session_ready": False, "rpc_v2_setup_diagnostic": MISSING_BOTH_DIAGNOSTIC}
+    )
+    assert rpc["rpc_v2_session_ready"] is False
+    assert rpc["rpc_v2_setup_diagnostic"] == MISSING_BOTH_DIAGNOSTIC
+    for expected in ("profile_instance_id", "auth_secret_file",
+                     "scripts/setup_isolated_profile.py", "doc/isolated-instance.md"):
+        assert expected in rpc["rpc_v2_setup_diagnostic"]
+    hostile = runtime_module._rpc_identity(
+        None, {"rpc_v2_setup_diagnostic": "synthetic-secret-sentinel"}
+    )
+    assert "synthetic-secret-sentinel" not in repr(hostile)
+    authenticated = runtime_module._rpc_identity(
+        _authenticated_manifest(), {"rpc_v2_setup_diagnostic": MISSING_BOTH_DIAGNOSTIC}
+    )
+    assert authenticated["rpc_v2_setup_diagnostic"] == ""
+
+
+def test_runtime_info_reports_safe_setup_guidance(monkeypatch, runtime_module):
+    state = ServerState()
+    connection = MagicMock()
+    connection.get_instance_info.return_value = {
+        "rpc_v2_session_ready": False,
+        "rpc_v2_setup_diagnostic": MISSING_BOTH_DIAGNOSTIC,
+    }
+    monkeypatch.setattr(runtime_module, "server_state", lambda: state)
+    monkeypatch.setattr(runtime_module, "server_connection", lambda: connection)
+    payload = runtime_module._runtime_info_payload()
+    assert payload["rpc"]["rpc_v2_setup_diagnostic"] == MISSING_BOTH_DIAGNOSTIC
+    assert payload["rpc"]["rpc_v2_session_ready"] is False

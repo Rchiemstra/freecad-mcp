@@ -32884,6 +32884,7 @@
       },
       "rpc_started_at": "rpc-started-contract",
       "rpc_v2_session_ready": true,
+      "rpc_v2_setup_diagnostic": "",
       "git_commit": "unknown",
       "git_dirty": null,
       "build_timestamp": "unknown",

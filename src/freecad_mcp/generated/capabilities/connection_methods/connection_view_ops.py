@@ -4,6 +4,8 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from freecad_mcp._shared.protocol.public_error import RPC_V2_SETUP_HINT
+
 logger = logging.getLogger("FreeCADMCPserver")
 
 
@@ -305,7 +307,7 @@ def open_document(conn, path: str, module: str | None = None) -> dict[str, Any]:
     return make_open_document_failure(
         "LEASE_PROTOCOL_REQUIRED",
         "This operation requires a handshake_v2 session and an "
-        "immutable authenticated request envelope. No document was opened.",
+        "immutable authenticated request envelope. No document was opened. " + RPC_V2_SETUP_HINT,
     )
 
 

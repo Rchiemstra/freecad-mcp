@@ -387,7 +387,7 @@ def test_session_manager_built_when_configured(monkeypatch):
     assert built[0].manifest.protocol_version == 2
 
 
-def test_v2_init_failure_is_visible_in_observe_mode(monkeypatch):
+def test_v2_init_failure_is_visible_in_observe_mode(monkeypatch, caplog):
     rpc_server = _prepare_authenticated_rpc_start(
         monkeypatch,
         session_manager=lambda **_kwargs: pytest.fail(
@@ -398,15 +398,21 @@ def test_v2_init_failure_is_visible_in_observe_mode(monkeypatch):
         rpc_server,
         "load_profile_secret",
         lambda _path: (_ for _ in ()).throw(
-            RuntimeError("trusted boot identity is unavailable")
+            RuntimeError("synthetic-secret-sentinel")
         ),
     )
 
     result = rpc_server.start_rpc_server()
 
     assert "WARNING: authenticated RPC protocol v2 is unavailable" in result
-    assert "trusted boot identity is unavailable" in result
+    info = rpc_server._addon_runtime.collaboration_bridge.get_instance_info()
+    public = result + repr(info) + caplog.text
+    assert "synthetic-secret-sentinel" not in public
     assert "profile_instance_id" in result
+    assert "auth_secret_file" in result
+    assert "scripts/setup_isolated_profile.py" in result
+    assert "doc/isolated-instance.md" in result
+    assert info["rpc_v2_setup_diagnostic"] in result
     assert rpc_server.rpc_session_manager is None
 
 
@@ -589,3 +595,26 @@ def test_remote_gui_toggle_preserves_legacy_observe_behavior(monkeypatch):
 
     assert saved[0]["remote_enabled"] is True
     assert saved[0]["rpc_bind_host"] == "0.0.0.0"
+
+
+def test_missing_v2_settings_use_fixed_public_diagnostics():
+    from addon.FreeCADMCP.rpc_server.server_lifecycle_ops.v2_session import (
+        initialize_rpc_v2_session,
+    )
+
+    for profile, secret_file, missing in (
+        ("", "", ("profile_instance_id", "auth_secret_file")),
+        ("", "synthetic-secret-path", ("profile_instance_id",)),
+        ("synthetic-profile", "", ("auth_secret_file",)),
+    ):
+        runtime = SimpleNamespace()
+        message = initialize_rpc_v2_session(
+            runtime, profile_id=profile, auth_secret_file=secret_file,
+            authentication_mode="observe", actual_host="127.0.0.1", actual_port=1,
+        )
+        assert all(name in message for name in missing)
+        assert "scripts/setup_isolated_profile.py" in message
+        assert "doc/isolated-instance.md" in message
+        assert "synthetic-secret-path" not in message
+        assert "synthetic-profile" not in message
+        assert runtime.rpc_session_manager is None

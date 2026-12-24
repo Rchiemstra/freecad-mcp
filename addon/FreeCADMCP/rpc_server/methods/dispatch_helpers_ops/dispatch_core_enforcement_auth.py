@@ -3,6 +3,11 @@ from __future__ import annotations
 # ruff: noqa: F403
 from ._support import *
 
+try:
+    from ...._shared.protocol.public_error import RPC_V2_SETUP_HINT
+except ImportError:
+    from _shared.protocol.public_error import RPC_V2_SETUP_HINT
+
 """Authentication helpers for enforced dispatch."""
 
 # Actor-scoped GUI methods that share the auth gate with lease/save verbs.
@@ -127,7 +132,7 @@ def elevate_rpc_session_identity_or_error(collaborators, identity_provider, iden
         return {
             "success": False,
             "error_code": "LEASE_PROTOCOL_REQUIRED",
-            "error": "This operation requires authenticated RPC v2",
+            "error": "This operation requires authenticated RPC v2. " + RPC_V2_SETUP_HINT,
         }
     session_token = identity.get("rpc_session_token")
     runtime_id = identity.get("instance_id")
@@ -137,7 +142,7 @@ def elevate_rpc_session_identity_or_error(collaborators, identity_provider, iden
             "error_code": "LEASE_PROTOCOL_REQUIRED",
             "error": (
                 "This operation requires a handshake_v2 session and an "
-                "immutable authenticated request envelope"
+                "immutable authenticated request envelope. " + RPC_V2_SETUP_HINT
             ),
         }
     try:
@@ -165,7 +170,7 @@ def authenticate_session_or_error(collaborators, dl, identity):
         return {
             "success": False,
             "error_code": "LEASE_PROTOCOL_REQUIRED",
-            "error": "This operation requires authenticated RPC v2",
+            "error": "This operation requires authenticated RPC v2. " + RPC_V2_SETUP_HINT,
         }
     session_token = identity.get("rpc_session_token")
     runtime_id = identity.get("instance_id")
@@ -175,7 +180,7 @@ def authenticate_session_or_error(collaborators, dl, identity):
             "error_code": "LEASE_PROTOCOL_REQUIRED",
             "error": (
                 "This operation requires a handshake_v2 session and an "
-                "immutable authenticated request envelope"
+                "immutable authenticated request envelope. " + RPC_V2_SETUP_HINT
             ),
         }
     try:
