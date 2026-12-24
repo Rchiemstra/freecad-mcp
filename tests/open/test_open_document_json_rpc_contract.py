@@ -276,3 +276,61 @@ def test_public_request_id_is_forwarded_and_invalid_id_is_refused(monkeypatch):
     assert result.isError
     assert result.structuredContent["error_code"] == "INVALID_ARGUMENT"
     assert transport.requests == []
+
+
+@pytest.mark.parametrize("code,message", [
+    ("REQUEST_IN_PROGRESS", "The matching authenticated request is still running"),
+    ("REQUEST_ID_REUSE", "Request ID was reused with different request content"),
+])
+@pytest.mark.parametrize("data_id", ["matching", "omitted", "mismatch", "malformed"])
+def test_public_open_preserves_mapped_replay_refusal(monkeypatch, code, message, data_id):
+    from addon.FreeCADMCP.rpc_server.lease_protocol import LeaseProtocolError, public_error
+    from addon.FreeCADMCP.rpc_server.methods.v2_methods_ops.invoke_v2_replay import in_progress_replay_response
+    from addon.FreeCADMCP.transport.json_rpc_errors import json_rpc_error_from_result
+
+    wrong_id = str(uuid.uuid4())
+
+    class Reply(_RecordingFreeCADTransport):
+        def request(self, path, payload, headers):
+            request = json.loads(payload)
+            self.requests.append((path, request, dict(headers)))
+            actual_id = request["params"][0]["request_id"]
+            if code == "REQUEST_IN_PROGRESS":
+                result = in_progress_replay_response(
+                    envelope=SimpleNamespace(request_id=actual_id), invocation_runtime_id="addon",
+                )
+            else:
+                result = public_error(LeaseProtocolError(code, message), request_id=actual_id)
+            if data_id == "omitted":
+                result.pop("request_id", None)
+            elif data_id in {"mismatch", "malformed"}:
+                result["request_id"] = wrong_id if data_id == "mismatch" else "not-a-uuid"
+            result["error"]["message"] += " test-session-token"
+            error = json_rpc_error_from_result(result)
+            assert error["code"] == -32001
+            assert str(request["id"]) != actual_id
+            body = {"jsonrpc": "2.0", "id": request["id"], "error": error}
+            return 200, {JSON_RPC_PROTOCOL_HEADER.lower(): (JSON_RPC_PROTOCOL_VALUE,)}, json.dumps(body).encode()
+
+    request_id = str(uuid.uuid4())
+    transport = Reply()
+    result = _invoke_registered(monkeypatch, transport, {
+        "path": "C:/models/part.FCStd", "request_id": request_id,
+    })
+    assert result.isError
+    data = result.structuredContent["data"]
+    assert data["retry_safe"] is False
+    assert data["request_id"] == request_id
+    assert result.structuredContent["request_id"] == request_id
+    assert wrong_id not in repr(result)
+    assert "test-session-token" not in repr(result)
+    if data_id in {"mismatch", "malformed"}:
+        assert data["error_code"] == "OPEN_DOCUMENT_TRANSPORT_UNCERTAIN"
+        assert message not in repr(result)
+        assert "get_request_status" not in repr(result)
+    else:
+        assert data["error_code"] == code
+        assert data["error"] == message + " [REDACTED]"
+        if code == "REQUEST_IN_PROGRESS":
+            assert "get_request_status" in result.content[0].text
+            assert "get_request_status" not in data["error"]

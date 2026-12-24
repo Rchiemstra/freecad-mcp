@@ -166,3 +166,56 @@ def test_mcp_task_cancellation_bridges_to_linked_authenticated_request(
         )
     assert cancelled_requests == ["linked-request"]
     assert get(task_id)["status"] == "cancelled"
+
+
+def test_open_document_task_opt_in_links_authenticated_request_and_sync_still_waits(monkeypatch):
+    from freecad_mcp.freecad_client import FreeCADConnection
+    from freecad_mcp.freecad_client_ops.connection_methods.connection_headers_ops import configure_rpc_session
+    from freecad_mcp.instrumented_server_ops.facade_bindings import bind_instrumented_fast_mcp
+    from freecad_mcp.rpc_session import RpcAuthenticationSession
+    from tests.open.test_open_document_json_rpc_contract import _RecordingFreeCADTransport
+
+    bind_instrumented_fast_mcp(InstrumentedFastMCP)
+    server = InstrumentedFastMCP("open-task-test")
+
+    @server.tool(name="open_document")
+    def open_document(path: str):
+        return path
+
+    connection = FreeCADConnection(mcp_instance_id=str(uuid.uuid4()))
+    session = RpcAuthenticationSession()
+    session.mark_connected("test-session-token", session_id="test-session", expires_at="2099-01-01T00:00:00Z")
+    configure_rpc_session(connection, session)
+    connection.server.transport.close()
+    transport = _RecordingFreeCADTransport()
+    connection.server.transport = transport
+    task_id = str(uuid.uuid4())
+    started = []
+
+    async def base_call(_name, arguments):
+        return connection.open_document(arguments["path"])
+
+    class Experimental:
+        task_metadata = object()
+
+        async def run_task(self, work, **_kwargs):
+            started.append(True)
+            return await work(SimpleNamespace(task=SimpleNamespace(taskId=task_id)))
+
+    monkeypatch.setattr(server, "_call_registered_tool", base_call)
+    monkeypatch.setattr(server, "get_context", lambda: _context(None))
+    monkeypatch.setattr("freecad_mcp.instrumented_server.emit_event", lambda *_args, **_kwargs: None)
+    try:
+        sync = asyncio.run(server.call_tool("open_document", {"path": "/model.FCStd"}))
+        assert sync["success"] is True
+        assert not started
+        monkeypatch.setattr(server, "get_context", lambda: _context(Experimental()))
+        task = asyncio.run(server.call_tool("open_document", {"path": "/model.FCStd"}))
+        assert task["success"] is True
+        assert started == [True]
+        envelope = transport.requests[-1][1]["params"][0]
+        assert envelope["operation"]["task_id"] == task_id
+        assert get(task_id)["request_id"] == envelope["request_id"] == task["request_id"]
+        assert get(task_id)["status"] == "completed"
+    finally:
+        connection.disconnect()
