@@ -731,9 +731,24 @@ def test_deferred_request_timeout_completes_before_execution() -> None:
     harness = _Harness()
     core = harness.core()
     state = {"blocked": True}
+    probes: list[str] = []
     executions: list[bool] = []
     completions: list[bool] = []
     errors: list[BaseException] = []
+    queued = threading.Event()
+    deferred = threading.Event()
+    original_enqueue = core._enqueue
+
+    def enqueue_before_defer_wait(request):
+        # Exclude queue scheduling and deferral from this timeout test. The
+        # real short completion wait starts only once the request is deferred.
+        request.deadline_at = None
+        should_wake = original_enqueue(request)
+        queued.set()
+        assert deferred.wait(30.0)
+        return should_wake
+
+    core._enqueue = enqueue_before_defer_wait
     submitter = threading.Thread(
         target=_capture,
         args=(
@@ -743,7 +758,7 @@ def test_deferred_request_timeout_completes_before_execution() -> None:
                 request_id="times-out",
                 session_id="session",
                 document_keys=("Model",),
-                defer_probe=_defer_while(state, "Model", []),
+                defer_probe=_defer_while(state, "Model", probes),
                 on_complete=lambda _request_id, outcome: completions.append(
                     outcome.ok
                 ),
@@ -752,14 +767,19 @@ def test_deferred_request_timeout_completes_before_execution() -> None:
             errors,
         ),
     )
-    queued = _track_queue(core)
     submitter.start()
     try:
         assert queued.wait(30.0)
         core.drain_one()
+        assert probes == ["Model"]
+        assert core.deferred_count == 1
+        assert harness.events.count("gui_execution_deferred") == 1
+        deferred.set()
         _join(submitter)
     finally:
+        deferred.set()
         _stop_and_join(core, submitter)
+        core._enqueue = original_enqueue
 
     assert len(errors) == 1 and isinstance(errors[0], GuiDispatchTimeout)
     assert errors[0].error_code == "GUI_TIMEOUT_BEFORE_EXECUTION"

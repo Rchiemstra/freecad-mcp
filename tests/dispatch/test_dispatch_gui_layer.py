@@ -405,7 +405,7 @@ def test_running_timeout_quarantines_until_late_completion() -> None:
         with pytest.raises(GuiBusyAfterTimeout):
             # Force the admission path even though this test thread owns the harness.
             core._is_gui_thread = lambda: False
-            core.submit(lambda: None, None)
+            core.submit(lambda: None, 30.0)
 
         release.set()
         _join(drainer)
