@@ -7,9 +7,15 @@ from ...execute_options import ExecuteOptions
 from ..._shared.protocol.execution_diagnostics import execution_diagnostics
 from ..._shared.protocol.json_rpc_client import JsonRpcRemoteError
 from ...freecad_client import FreeCADConnection
+from ...outcomes import extract_error_code
 from ...responses.constants import ToolResponse
 from ...responses.execute_result import from_execute_result
-from ...responses.tool_results import capture_read_screenshot, tool_fail, tool_ok
+from ...responses.tool_results import (
+    capture_read_screenshot,
+    screenshot_error_message,
+    tool_fail,
+    tool_ok,
+)
 from ..parametric_ops.capture_state import capture_state_operation
 
 logger = logging.getLogger("FreeCADMCPserver")
@@ -180,6 +186,12 @@ def get_view_operation(
     except Exception as e:
         logger.error(f"Failed to get view: {e!s}")
         return tool_fail(f"Failed to get view: {e!s}")
+    if isinstance(screenshot, dict):
+        return tool_fail(
+            f"Failed to get view: {screenshot_error_message(screenshot)}",
+            structured=screenshot,
+            error_code=extract_error_code(screenshot),
+        )
     if screenshot is not None:
         focus_bits = []
         if focus_object:

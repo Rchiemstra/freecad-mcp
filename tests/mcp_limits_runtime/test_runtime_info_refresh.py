@@ -104,3 +104,10 @@ def test_registered_runtime_tool_reports_transport_failure(monkeypatch):
 
     with pytest.raises(ToolError, match="FreeCAD RPC endpoint unavailable"):
         asyncio.run(mcp.call_tool("get_runtime_info", {}))
+
+
+def test_get_view_requires_authenticated_rpc_v2(runtime_module):
+    unavailable = runtime_module._tool_availability(authenticated_rpc_v2=False)["unavailable_tools"]
+    assert {"tool": "get_view", "reason": "requires_authenticated_rpc_v2"} in unavailable
+    available = runtime_module._tool_availability(authenticated_rpc_v2=True)["unavailable_tools"]
+    assert not any(item["tool"] == "get_view" for item in available)
