@@ -236,11 +236,14 @@ class GuiLog:
                 continue
             with path.open(encoding="utf-8", errors="replace") as stream:
                 stream.seek(self._offsets[path])
-                lines.extend(stream.read().splitlines())
+                # The run folder has a random name, which may contain a word like "wrn".
+                run_folder = str(path.parent.parent)
+                lines.extend((line, run_folder) for line in stream.read().splitlines())
         return [
             line
-            for line in lines
-            if _PROBLEM.search(line) and not any(p.search(line) for p in patterns)
+            for line, run_folder in lines
+            if _PROBLEM.search(line.replace(run_folder, ""))
+            and not any(p.search(line) for p in patterns)
         ]
 
 
