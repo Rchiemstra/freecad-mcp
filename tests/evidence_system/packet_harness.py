@@ -90,7 +90,7 @@ def main(request):
 """ % (str(worker_root / "offline_worker.py"), str(replacement), str(root / "worker-swap-hook"))).encode()
 
 
-_WORKER = '''from datetime import datetime,timezone
+_WORKER = '''from datetime import datetime,timedelta,timezone
 from pathlib import Path
 import hashlib,json,sys
 mutation=json.loads(__MUTATION_JSON__); request=json.loads(Path(sys.argv[3]).read_text()); binding=request["binding"]; policy=request["policy"]; kind=mutation.get("kind")
@@ -100,7 +100,7 @@ checks=("package","authorization","configured_candidate","raw_candidate","reposi
 if sys.argv[1]=="--preflight-request":
  if kind=="worker_swap": print("{");raise SystemExit()
  values={"package":binding["package_manifest"],"authorization":{"authorization_sha256":binding["authorization_sha256"],"signature_sha256":binding["signature_sha256"]},"configured_candidate":binding["configured_candidate"],"raw_candidate":binding["raw_candidate"],"repository":binding["repository"],"sources":policy["sources"],"binaries":policy["binaries"],"image":binding["image"],"output_freshness":True,"conflicting_processes":[],"port":{"available":True},"cache":{"clean":True},"resolved_outer_command":policy["outer_argv"],"resolved_executor_command":policy["executor_argv"],"resolved_docker_command":policy["docker_argv"],"environment":policy["environment"],"mounts":policy["mounts"],"timestamp_freshness":True}; rows=[{"id":name,"status":"PASS","binding":binding,"value":values[name]} for name in checks]
- observed=datetime.now(timezone.utc).isoformat()
+ observed=(datetime.fromisoformat(binding["start_utc"])+timedelta(seconds=mutation.get("observed_offset_seconds",0))).isoformat()
  if kind=="preflight":
   if mutation["check"]=="timestamp_freshness": observed="2000-01-01T00:00:00+00:00"
   else:

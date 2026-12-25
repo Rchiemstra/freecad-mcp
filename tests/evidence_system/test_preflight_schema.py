@@ -1,11 +1,13 @@
 """Schema-44 preflight mutations; each test reaches its named guard."""
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import sys
 import hashlib
+
+import pytest
 
 from freecad_mcp.evidence_system.bindings import ExecutionBinding
 from freecad_mcp.evidence_system.policy import EvidencePolicy, PREFLIGHT_CHECKS
@@ -155,3 +157,28 @@ def test_stale_timestamp_reaches_timestamp_freshness_guard(tmp_path):
     result, output = run_packet(tmp_path, {"kind": "preflight", "check": "timestamp_freshness"})
     assert result["issue"] == {"stage": "preflight", "code": "PREFLIGHT_TIMESTAMP_FRESHNESS", "artifact": "preflight.json", "field": "/observed_utc"}
     assert not (output / "final-verdict.json").exists()
+
+
+# The packet's observed_utc is written relative to the check's own fixed "now"
+# (binding start_utc), so none of these results depend on machine speed.
+def _issue_at_offset(tmp_path, offset_seconds: int) -> dict[str, str]:
+    result, _ = run_packet(tmp_path, {"kind": "preflight", "check": "image", "observed_offset_seconds": offset_seconds})
+    return result["issue"]
+
+
+@pytest.mark.parametrize("offset", [-60, -1, 0, 5])
+def test_packet_inside_freshness_window_reaches_next_guard(tmp_path, offset):
+    assert _issue_at_offset(tmp_path, offset)["code"] == "PREFLIGHT_IMAGE_FAILED"
+
+
+@pytest.mark.parametrize("offset", [-61, -3600, 6])
+def test_packet_outside_freshness_window_is_rejected_as_stale(tmp_path, offset):
+    issue = _issue_at_offset(tmp_path, offset)
+    assert (issue["code"], issue["field"]) == ("PREFLIGHT_TIMESTAMP_FRESHNESS", "/observed_utc")
+
+
+@pytest.mark.parametrize("delay,code", [(0, None), (60, None), (61, "PREFLIGHT_TIMESTAMP_FRESHNESS"), (3600, "PREFLIGHT_TIMESTAMP_FRESHNESS"), (-5, None), (-6, "PREFLIGHT_TIMESTAMP_FRESHNESS")])
+def test_freshness_check_with_fixed_now(delay, code):
+    raw = json.dumps(packet()).encode()
+    result = validate(raw, BINDING, POLICY, NOW + timedelta(seconds=delay))
+    assert (result.issue.code if result.issue else None) == code
