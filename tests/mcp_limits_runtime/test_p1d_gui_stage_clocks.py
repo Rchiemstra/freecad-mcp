@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import threading
-import time
 from typing import Any
 
 import pytest
 
+from addon.FreeCADMCP.dispatch import gui_stage_clock
 from addon.FreeCADMCP.dispatch.gui_core import GuiDispatchCore
 from addon.FreeCADMCP.dispatch.gui_errors import (
     GuiBusyAfterTimeout,
@@ -37,11 +37,31 @@ _REQUIRED_STAGE_FIELDS = _MS_STAGE_FIELDS + (
 )
 
 
+class _FakeClock:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._now = 0.0
+
+    def monotonic(self) -> float:
+        with self._lock:
+            return self._now
+
+    def advance_ms(self, amount_ms: float) -> None:
+        with self._lock:
+            self._now += amount_ms / 1000.0
+
+    def attach(self, stage_clock: Any) -> None:
+        now = self.monotonic()
+        stage_clock.submitted_at = now
+        stage_clock.queued_at = now
+
+
 class _Harness:
     def __init__(self) -> None:
         self.owner = threading.get_ident()
         self.events: list[dict[str, Any]] = []
         self.busy = False
+        self._telemetry = threading.Condition()
 
     def is_gui_thread(self) -> bool:
         return threading.get_ident() == self.owner
@@ -57,7 +77,25 @@ class _Harness:
         callback()
 
     def emit(self, _source: str, event: str, **fields: Any) -> None:
-        self.events.append({"event": event, **fields})
+        with self._telemetry:
+            self.events.append({"event": event, **fields})
+            self._telemetry.notify_all()
+
+    def wait_for_event(self, event_name: str) -> dict[str, Any]:
+        with self._telemetry:
+            self._telemetry.wait_for(
+                lambda: any(
+                    entry.get("event") == event_name for entry in self.events
+                ),
+                timeout=30.0,
+            )
+            for entry in self.events:
+                if entry.get("event") == event_name:
+                    return entry
+        raise AssertionError(
+            f"timed out waiting for {event_name!r}; saw "
+            f"{[e.get('event') for e in self.events]}"
+        )
 
     def core(self) -> GuiDispatchCore:
         return GuiDispatchCore(
@@ -69,11 +107,29 @@ class _Harness:
         )
 
 
-def _wait_until(predicate, timeout: float = 2.0) -> None:
-    deadline = time.monotonic() + timeout
-    while not predicate() and time.monotonic() < deadline:
-        time.sleep(0.001)
-    assert predicate()
+def _track_queue(core: GuiDispatchCore) -> threading.Event:
+    queued = threading.Event()
+    original = core._enqueue
+
+    def enqueue(request):
+        wake = original(request)
+        queued.set()
+        return wake
+
+    core._enqueue = enqueue
+    return queued
+
+
+def _join(thread: threading.Thread) -> None:
+    thread.join(timeout=30.0)
+    assert not thread.is_alive()
+
+
+def _stop_and_join(core: GuiDispatchCore, *threads: threading.Thread) -> None:
+    if any(thread.is_alive() for thread in threads):
+        core.stop_accepting()
+    for thread in threads:
+        _join(thread)
 
 
 def _terminal_event(harness: _Harness) -> dict[str, Any]:
@@ -98,18 +154,6 @@ def _stage_payload(entry: dict[str, Any]) -> dict[str, Any]:
     return payload
 
 
-def _wait_for_event(harness: _Harness, event_name: str, timeout: float = 2.0) -> dict[str, Any]:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        for entry in harness.events:
-            if entry.get("event") == event_name:
-                return entry
-        time.sleep(0.001)
-    raise AssertionError(
-        f"timed out waiting for {event_name!r}; saw {[e.get('event') for e in harness.events]}"
-    )
-
-
 def _ms(value: object) -> float:
     return 0.0 if value is None else float(value)
 
@@ -121,9 +165,21 @@ def test_baseline_terminal_telemetry_exposes_stage_fields_and_duration() -> None
     _stage_payload(_terminal_event(harness))
 
 
-def test_nested_native_commit_topology_matches_response_total() -> None:
+def test_nested_native_commit_topology_matches_response_total(monkeypatch) -> None:
     harness = _Harness()
     core = harness.core()
+    clock = _FakeClock()
+    monkeypatch.setattr(gui_stage_clock, "time", clock)
+    queued = threading.Event()
+    original_enqueue = core._enqueue
+
+    def enqueue(request):
+        clock.attach(request.stage_clock)
+        wake = original_enqueue(request)
+        queued.set()
+        return wake
+
+    core._enqueue = enqueue
 
     def task() -> str:
         from addon.FreeCADMCP.dispatch.gui_stage_clock import current_stage_clock
@@ -131,27 +187,34 @@ def test_nested_native_commit_topology_matches_response_total() -> None:
         active = current_stage_clock()
         assert active is not None
         active.begin_admission()
-        time.sleep(0.02)
+        clock.advance_ms(20.0)
         active.end_admission()
         active.begin_native_commit()
-        time.sleep(0.01)
+        clock.advance_ms(10.0)
         active.begin_mutation_callback()
-        time.sleep(0.03)
+        clock.advance_ms(30.0)
         active.end_mutation_callback()
-        time.sleep(0.01)
+        clock.advance_ms(10.0)
         active.begin_postcondition()
-        time.sleep(0.02)
+        clock.advance_ms(20.0)
         active.end_postcondition()
         active.end_native_commit()
         return "done"
 
     thread = threading.Thread(target=lambda: core.submit(task, 2.0))
-    thread.start()
-    _wait_until(lambda: core.pending_count == 1)
     drainer = threading.Thread(target=lambda: harness.drain_as_owner(core))
-    drainer.start()
-    drainer.join(timeout=2.0)
-    thread.join(timeout=2.0)
+    threads: list[threading.Thread] = []
+    try:
+        thread.start()
+        threads.append(thread)
+        assert queued.wait(30.0)
+        drainer.start()
+        threads.append(drainer)
+        _join(drainer)
+        _join(thread)
+    finally:
+        _stop_and_join(core, *threads)
+        core._enqueue = original_enqueue
     entry = _terminal_event(harness)
     payload = _stage_payload(entry)
     pre_commit = (
@@ -167,24 +230,43 @@ def test_nested_native_commit_topology_matches_response_total() -> None:
     assert entry["duration_ms"] == response_total
 
 
-def test_timeout_during_open_native_commit_closes_native_commit_ms() -> None:
+def test_timeout_during_open_native_commit_closes_native_commit_ms(
+    monkeypatch,
+) -> None:
     harness = _Harness()
     core = harness.core()
+    clock = _FakeClock()
+    monkeypatch.setattr(gui_stage_clock, "time", clock)
     hold = threading.Event()
     started = threading.Event()
+    queued = threading.Event()
     slow_errors: list[BaseException] = []
     request_timeout_s = 0.05
+    original_enqueue = core._enqueue
+
+    def enqueue_before_timeout_wait(request):
+        # Exclude queue scheduling from this running-timeout test. The real
+        # short completion wait starts only once the GUI callable is running.
+        request.deadline_at = None
+        clock.attach(request.stage_clock)
+        should_wake = original_enqueue(request)
+        queued.set()
+        assert started.wait(30.0)
+        return should_wake
+
+    core._enqueue = enqueue_before_timeout_wait
 
     def slow_task() -> None:
         from addon.FreeCADMCP.dispatch.gui_stage_clock import current_stage_clock
 
-        started.set()
         active = current_stage_clock()
         assert active is not None
         active.begin_admission()
         active.end_admission()
         active.begin_native_commit()
-        hold.wait(timeout=float(_GUI_RPC_TIMEOUT_S) + 1.0)
+        clock.advance_ms(50.0)
+        started.set()
+        hold.wait(timeout=30.0)
         active.end_native_commit()
 
     def slow_runner() -> None:
@@ -194,25 +276,33 @@ def test_timeout_during_open_native_commit_closes_native_commit_ms() -> None:
             slow_errors.append(exc)
 
     slow_thread = threading.Thread(target=slow_runner)
-    slow_thread.start()
-    _wait_until(lambda: core.pending_count == 1)
     drainer = threading.Thread(target=lambda: harness.drain_as_owner(core))
-    drainer.start()
-    assert started.wait(timeout=2.0)
-    slow_thread.join(timeout=2.0)
-    assert len(slow_errors) == 1
-    assert isinstance(slow_errors[0], GuiDispatchTimeout)
-    timeout_entry = _wait_for_event(harness, "gui_execution_timeout")
-    payload = dict(timeout_entry.get("payload") or {})
-    response_total = payload.get("response_total_ms")
-    assert timeout_entry.get("duration_ms") == response_total
-    assert payload["timeout_stage"] == "during_execution"
-    assert payload["completion_uncertain"] is True
-    assert payload["mutation_started"] is False
-    assert payload["native_commit_ms"] is not None
-    assert _ms(payload["native_commit_ms"]) > 0.0
-    hold.set()
-    drainer.join(timeout=2.0)
+    threads: list[threading.Thread] = []
+    try:
+        slow_thread.start()
+        threads.append(slow_thread)
+        assert queued.wait(30.0)
+        drainer.start()
+        threads.append(drainer)
+        timeout_entry = harness.wait_for_event("gui_execution_timeout")
+        _join(slow_thread)
+        assert len(slow_errors) == 1
+        assert isinstance(slow_errors[0], GuiDispatchTimeout)
+        payload = dict(timeout_entry.get("payload") or {})
+        response_total = payload.get("response_total_ms")
+        assert timeout_entry.get("duration_ms") == response_total
+        assert payload["timeout_stage"] == "during_execution"
+        assert payload["completion_uncertain"] is True
+        assert payload["mutation_started"] is False
+        assert payload["native_commit_ms"] is not None
+        assert _ms(payload["native_commit_ms"]) > 0.0
+        hold.set()
+        _join(drainer)
+    finally:
+        hold.set()
+        started.set()
+        _stop_and_join(core, *threads)
+        core._enqueue = original_enqueue
 
 
 def test_injected_31s_native_commit_maps_timed_out_uncertain() -> None:
@@ -220,12 +310,25 @@ def test_injected_31s_native_commit_maps_timed_out_uncertain() -> None:
     core = harness.core()
     hold = threading.Event()
     started = threading.Event()
+    queued = threading.Event()
     slow_errors: list[BaseException] = []
     request_timeout_s = 0.05
+    original_enqueue = core._enqueue
+
+    def enqueue_before_timeout_wait(request):
+        # Exclude queue scheduling from this running-timeout test. The real
+        # short completion wait starts only once the GUI callable is running.
+        request.deadline_at = None
+        should_wake = original_enqueue(request)
+        queued.set()
+        assert started.wait(30.0)
+        return should_wake
+
+    core._enqueue = enqueue_before_timeout_wait
 
     def slow_task() -> None:
         started.set()
-        hold.wait(timeout=float(_GUI_RPC_TIMEOUT_S) + 1.0)
+        hold.wait(timeout=30.0)
 
     def slow_runner() -> None:
         try:
@@ -234,14 +337,23 @@ def test_injected_31s_native_commit_maps_timed_out_uncertain() -> None:
             slow_errors.append(exc)
 
     slow_thread = threading.Thread(target=slow_runner)
-    slow_thread.start()
-    _wait_until(lambda: core.pending_count == 1)
     drainer = threading.Thread(target=lambda: harness.drain_as_owner(core))
-    drainer.start()
-    assert started.wait(timeout=2.0)
-    slow_thread.join(timeout=2.0)
-    hold.set()
-    drainer.join(timeout=2.0)
+    threads: list[threading.Thread] = []
+    try:
+        slow_thread.start()
+        threads.append(slow_thread)
+        assert queued.wait(30.0)
+        drainer.start()
+        threads.append(drainer)
+        assert started.wait(30.0)
+        _join(slow_thread)
+        hold.set()
+        _join(drainer)
+    finally:
+        hold.set()
+        started.set()
+        _stop_and_join(core, *threads)
+        core._enqueue = original_enqueue
     assert len(slow_errors) == 1
     exc = slow_errors[0]
     assert isinstance(exc, GuiDispatchTimeout)
@@ -264,10 +376,14 @@ def test_short_timeout_before_execution_when_never_started() -> None:
         except BaseException as exc:
             errors.append(exc)
 
+    queued = _track_queue(core)
     thread = threading.Thread(target=runner)
     thread.start()
-    _wait_until(lambda: core.pending_count == 1)
-    thread.join(timeout=1.0)
+    try:
+        assert queued.wait(30.0)
+        _join(thread)
+    finally:
+        _stop_and_join(core, thread)
     assert len(errors) == 1
     exc = errors[0]
     assert isinstance(exc, GuiDispatchTimeout)
@@ -278,37 +394,64 @@ def test_short_timeout_before_execution_when_never_started() -> None:
     assert payload["mutation_started"] is False
 
 
-def test_outstanding_two_second_request_records_queue_wait() -> None:
+def test_outstanding_two_second_request_records_queue_wait(monkeypatch) -> None:
     harness = _Harness()
     core = harness.core()
+    clock = _FakeClock()
+    monkeypatch.setattr(gui_stage_clock, "time", clock)
     gate = threading.Event()
     first_started = threading.Event()
+    first_queued = threading.Event()
+    second_queued = threading.Event()
 
     def first() -> str:
         first_started.set()
-        gate.wait(timeout=5.0)
+        gate.wait(timeout=30.0)
         return "first"
 
     def second() -> str:
         return "second"
 
+    original_enqueue = core._enqueue
+
+    def enqueue(request):
+        clock.attach(request.stage_clock)
+        wake = original_enqueue(request)
+        if request.callable is first:
+            first_queued.set()
+        else:
+            second_queued.set()
+        return wake
+
+    core._enqueue = enqueue
+
     first_thread = threading.Thread(target=lambda: core.submit(first, 5.0))
     second_thread = threading.Thread(target=lambda: core.submit(second, 5.0))
-    first_thread.start()
-    _wait_until(lambda: core.pending_count == 1)
     drainer = threading.Thread(target=lambda: harness.drain_as_owner(core))
-    drainer.start()
-    assert first_started.wait(timeout=2.0)
-    second_thread.start()
-    _wait_until(lambda: core.pending_count == 1)
-    time.sleep(0.05)
-    gate.set()
-    first_thread.join(timeout=5.0)
-    drainer.join(timeout=5.0)
     second_drainer = threading.Thread(target=lambda: harness.drain_as_owner(core))
-    second_drainer.start()
-    second_thread.join(timeout=5.0)
-    second_drainer.join(timeout=5.0)
+    threads: list[threading.Thread] = []
+    try:
+        first_thread.start()
+        threads.append(first_thread)
+        assert first_queued.wait(30.0)
+        drainer.start()
+        threads.append(drainer)
+        assert first_started.wait(30.0)
+        second_thread.start()
+        threads.append(second_thread)
+        assert second_queued.wait(30.0)
+        clock.advance_ms(50.0)
+        gate.set()
+        _join(first_thread)
+        _join(drainer)
+        second_drainer.start()
+        threads.append(second_drainer)
+        _join(second_thread)
+        _join(second_drainer)
+    finally:
+        gate.set()
+        _stop_and_join(core, *threads)
+        core._enqueue = original_enqueue
     completed = [
         entry
         for entry in harness.events
@@ -328,14 +471,30 @@ def test_quarantined_second_request_reports_gui_busy_after_timeout() -> None:
     core = harness.core()
     hold = threading.Event()
     slow_started = threading.Event()
+    slow_queued = threading.Event()
     slow_errors: list[BaseException] = []
     errors: list[BaseException] = []
 
+    inflight_id = "11111111-2222-4333-8444-555555555555"
+
     def slow() -> None:
         slow_started.set()
-        hold.wait(timeout=5.0)
+        hold.wait(timeout=30.0)
 
-    inflight_id = "11111111-2222-4333-8444-555555555555"
+    original_enqueue = core._enqueue
+
+    def enqueue_before_timeout_wait(request):
+        if request.request_id != inflight_id:
+            return original_enqueue(request)
+        # Exclude queue scheduling from this running-timeout test. The real
+        # short completion wait starts only once the GUI callable is running.
+        request.deadline_at = None
+        should_wake = original_enqueue(request)
+        slow_queued.set()
+        assert slow_started.wait(30.0)
+        return should_wake
+
+    core._enqueue = enqueue_before_timeout_wait
 
     def slow_runner() -> None:
         try:
@@ -355,20 +514,30 @@ def test_quarantined_second_request_reports_gui_busy_after_timeout() -> None:
             errors.append(exc)
 
     slow_thread = threading.Thread(target=slow_runner)
-    slow_thread.start()
-    _wait_until(lambda: core.pending_count == 1)
     drainer = threading.Thread(target=lambda: harness.drain_as_owner(core))
-    drainer.start()
-    assert slow_started.wait(timeout=2.0)
-    slow_thread.join(timeout=2.0)
-    assert len(slow_errors) == 1
-    assert isinstance(slow_errors[0], GuiDispatchTimeout)
-    assert slow_errors[0].error_code == "GUI_TIMEOUT_DURING_EXECUTION"
     blocked_thread = threading.Thread(target=blocked)
-    blocked_thread.start()
-    blocked_thread.join(timeout=2.0)
-    hold.set()
-    drainer.join(timeout=2.0)
+    threads: list[threading.Thread] = []
+    try:
+        slow_thread.start()
+        threads.append(slow_thread)
+        assert slow_queued.wait(30.0)
+        drainer.start()
+        threads.append(drainer)
+        assert slow_started.wait(30.0)
+        _join(slow_thread)
+        assert len(slow_errors) == 1
+        assert isinstance(slow_errors[0], GuiDispatchTimeout)
+        assert slow_errors[0].error_code == "GUI_TIMEOUT_DURING_EXECUTION"
+        blocked_thread.start()
+        threads.append(blocked_thread)
+        _join(blocked_thread)
+        hold.set()
+        _join(drainer)
+    finally:
+        hold.set()
+        slow_started.set()
+        _stop_and_join(core, *threads)
+        core._enqueue = original_enqueue
     assert len(errors) == 1
     assert isinstance(errors[0], GuiBusyAfterTimeout)
     assert errors[0].error_code == "GUI_BUSY_AFTER_TIMEOUT"
