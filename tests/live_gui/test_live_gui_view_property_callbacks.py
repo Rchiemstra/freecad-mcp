@@ -8,7 +8,10 @@ pytestmark = pytest.mark.live_gui
 
 
 def test_owner_view_property_callback_delivery(mcp, gui_log, freecad_source_root):
-    source = freecad_source_root / "src/Mod/Test/GuiDocument.py"
+    # FreeCAD renamed GuiDocument.py; accept checkouts from before and after.
+    source = freecad_source_root / "src/Mod/Test/TestGuiDocument.py"
+    if not source.is_file():
+        source = freecad_source_root / "src/Mod/Test/GuiDocument.py"
     code = f"""import importlib.util, unittest, io
 spec=importlib.util.spec_from_file_location('presentation_admission_regression', {str(source)!r})
 module=importlib.util.module_from_spec(spec)

@@ -9,7 +9,11 @@ def _fixture(mcp, doc, drawing, freecad_source_root):
     assert_ok(mcp.call('create_document', name=doc))
     code = "import FreeCAD\ndoc=FreeCAD.getDocument(%r)\nbox=doc.addObject('Part::Box','Box')\nbox.Length=40;box.Width=20;box.Height=10\n" % doc
     if drawing:
-        template = freecad_source_root / "src/Mod/TechDraw/Templates/Default_Template_A4_Landscape.svg"
+        # FreeCAD moved its templates; accept checkouts from before and after.
+        templates = freecad_source_root / "src/Mod/TechDraw/Templates"
+        template = templates / "Blank/A4/landscape/A4_blank_landscape.svg"
+        if not template.is_file():
+            template = templates / "Default_Template_A4_Landscape.svg"
         code += f"""page=doc.addObject('TechDraw::DrawPage','Page')
 tpl=doc.addObject('TechDraw::DrawSVGTemplate','Template')
 tpl.Template={str(template)!r}
